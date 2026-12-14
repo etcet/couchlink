@@ -30,5 +30,6 @@ struct KbmCursorView {
 };
 KbmCursorView KbmCursor();
 void StartFakeCursor();
+void WakeFakeCursor();
 
 }  // namespace cl

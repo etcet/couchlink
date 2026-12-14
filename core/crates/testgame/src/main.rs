@@ -4,7 +4,7 @@
 //! a JSON status file every 200 ms: pid, seat, window rect, style, whether it is the foreground
 //! window, the arguments it got and the environment variables it was given.
 //!
-//! usage: testgame [--seat N] [--player NAME] [--out FILE] [--exit-after-ms N] [--hang-after-ms N]
+//! usage: testgame [--seat N] [--player NAME] [--out FILE] [--trace-input FILE] [--exit-after-ms N] [--hang-after-ms N]
 //!        testgame --listen PORT [--out FILE]      (no window; listens on 127.0.0.1:PORT, a stand-in server)
 //!
 //! Also read once at start and reported as `"files"` and `"registry"` in the status file, so a test can see what the
@@ -27,6 +27,7 @@ struct Info {
     seat: Option<u32>,
     player: String,
     out: Option<PathBuf>,
+    trace_input: Option<PathBuf>,
     args: Vec<String>,
     env: BTreeMap<String, String>,
     exit_after: Option<Duration>,
@@ -50,6 +51,7 @@ fn parse() -> Info {
     let mut seat = env.get("COUCHLINK_SEAT").and_then(|s| s.parse().ok());
     let mut player = env.get("COUCHLINK_PLAYER").cloned().unwrap_or_default();
     let mut out = env.get("COUCHLINK_TESTGAME_OUT").map(PathBuf::from);
+    let mut trace_input = env.get("COUCHLINK_TESTGAME_TRACE_INPUT").map(PathBuf::from);
     let (mut exit_after, mut hang_after, mut listen) = (None, None, None);
     let (mut report_files, mut report_regs): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let mut it = args.iter();
@@ -59,6 +61,7 @@ fn parse() -> Info {
             "--seat" => seat = value().parse().ok(),
             "--player" => player = value(),
             "--out" => out = Some(PathBuf::from(value())),
+            "--trace-input" => trace_input = Some(PathBuf::from(value())),
             "--exit-after-ms" => exit_after = value().parse().ok().map(Duration::from_millis),
             "--hang-after-ms" => hang_after = value().parse().ok().map(Duration::from_millis),
             "--listen" => listen = value().parse().ok(),
@@ -68,7 +71,7 @@ fn parse() -> Info {
         }
     }
     let reported = report(&report_files, &report_regs);
-    Info { seat, player, out, args, env, exit_after, hang_after, listen, reported, started: Instant::now() }
+    Info { seat, player, out, trace_input, args, env, exit_after, hang_after, listen, reported, started: Instant::now() }
 }
 
 /// The text of each file and the value of each registry entry, as JSON object members.
@@ -205,6 +208,9 @@ fn main() {
     if let Some(port) = info().listen {
         serve(port);
     } else {
+        if let Some(path) = info().trace_input.clone() {
+            input_trace::spawn(path, info().seat, info().started);
+        }
         run_window();
     }
 }
@@ -454,6 +460,236 @@ mod win {
                 DispatchMessageW(&msg);
             }
             write_status(None, false);
+        }
+    }
+}
+
+/// Opt-in game-side controller input tracer (`--trace-input FILE`).
+///
+/// Writes one JSON object per line as slots connect, disconnect, or change buttons/axes/triggers.
+/// On Windows this polls `XInputGetState` across XInput user indices 0..4 through the game's
+/// normal XInput DLLs (so Couchlink's hook intercepts it the same way it intercepts a real game).
+mod input_trace {
+    use std::fs::File;
+    use std::io::{BufWriter, Write};
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    const XUSER_MAX_COUNT: usize = 4;
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct PadSnapshot {
+        pub buttons: u16,
+        pub lt: u8,
+        pub rt: u8,
+        pub lx: i16,
+        pub ly: i16,
+        pub rx: i16,
+        pub ry: i16,
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    impl PadSnapshot {
+        fn is_neutral(&self) -> bool {
+            *self == Self::default()
+        }
+    }
+
+    /// Tracks per-slot connection and state across polls and formats JSONL lines for changes.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    #[derive(Default)]
+    pub struct Tracker {
+        slots: [Option<PadSnapshot>; XUSER_MAX_COUNT],
+    }
+
+    impl Tracker {
+        pub fn start_line(ms: u128, api: &str, seat: Option<u32>) -> String {
+            format!(
+                "{{\"ms\":{ms},\"event\":\"start\",\"api\":\"{api}\",\"seat\":{}}}",
+                seat.map_or("null".to_string(), |n| n.to_string())
+            )
+        }
+
+        #[cfg_attr(not(windows), allow(dead_code))]
+        pub fn update(&mut self, ms: u128, api: &str, slot: usize, next: Option<PadSnapshot>) -> Vec<String> {
+            let mut lines = Vec::new();
+            let prev = self.slots[slot];
+            match (prev, next) {
+                (None, None) => {}
+                (None, Some(s)) => {
+                    lines.push(format!("{{\"ms\":{ms},\"event\":\"connected\",\"api\":\"{api}\",\"slot\":{slot}}}"));
+                    if !s.is_neutral() {
+                        lines.push(Self::state_line(ms, api, slot, s));
+                    }
+                }
+                (Some(_), None) => {
+                    lines.push(format!("{{\"ms\":{ms},\"event\":\"disconnected\",\"api\":\"{api}\",\"slot\":{slot}}}"));
+                }
+                (Some(old), Some(s)) if old != s => {
+                    lines.push(Self::state_line(ms, api, slot, s));
+                }
+                (Some(_), Some(_)) => {}
+            }
+            self.slots[slot] = next;
+            lines
+        }
+
+        fn state_line(ms: u128, api: &str, slot: usize, s: PadSnapshot) -> String {
+            format!(
+                "{{\"ms\":{ms},\"event\":\"state\",\"api\":\"{api}\",\"slot\":{slot},\"buttons\":{},\"lt\":{},\"rt\":{},\"lx\":{},\"ly\":{},\"rx\":{},\"ry\":{}}}",
+                s.buttons, s.lt, s.rt, s.lx, s.ly, s.rx, s.ry
+            )
+        }
+    }
+
+    fn create_writer(path: &PathBuf) -> Option<BufWriter<File>> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match File::create(path) {
+            Ok(f) => Some(BufWriter::new(f)),
+            Err(e) => {
+                eprintln!("testgame: cannot create trace file {}: {e}", path.display());
+                None
+            }
+        }
+    }
+
+    fn write_line(w: &mut BufWriter<File>, line: &str) {
+        let _ = writeln!(w, "{line}");
+        let _ = w.flush();
+    }
+
+    pub fn spawn(path: PathBuf, seat: Option<u32>, started: Instant) {
+        let _ = std::thread::Builder::new().name("input-trace".into()).spawn(move || {
+            let Some(mut w) = create_writer(&path) else {
+                return;
+            };
+            #[cfg(windows)]
+            run_windows(&mut w, seat, started);
+            #[cfg(not(windows))]
+            {
+                write_line(&mut w, &Tracker::start_line(started.elapsed().as_millis(), "none", seat));
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    fn run_windows(w: &mut BufWriter<File>, seat: Option<u32>, started: Instant) {
+        use std::time::Duration;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct XInputGamepad {
+            buttons: u16,
+            left_trigger: u8,
+            right_trigger: u8,
+            thumb_lx: i16,
+            thumb_ly: i16,
+            thumb_rx: i16,
+            thumb_ry: i16,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct XInputState {
+            packet_number: u32,
+            gamepad: XInputGamepad,
+        }
+
+        type GetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+        let get_state: Option<GetStateFn> = [c"xinput1_4.dll", c"xinput1_3.dll", c"xinput9_1_0.dll"]
+            .into_iter()
+            .find_map(|dll| unsafe {
+                // SAFETY: `dll` and `c"XInputGetState"` are static NUL-terminated C strings.
+                let module = LoadLibraryA(dll.as_ptr().cast());
+                if module.is_null() {
+                    return None;
+                }
+                let proc = GetProcAddress(module, c"XInputGetState".as_ptr().cast())?;
+                Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, GetStateFn>(proc))
+            });
+
+        let Some(get_state) = get_state else {
+            write_line(w, &Tracker::start_line(started.elapsed().as_millis(), "xinput-unavailable", seat));
+            return;
+        };
+
+        write_line(w, &Tracker::start_line(started.elapsed().as_millis(), "xinput", seat));
+        let mut tracker = Tracker::default();
+        loop {
+            let ms = started.elapsed().as_millis();
+            for slot in 0..XUSER_MAX_COUNT {
+                let mut st = XInputState::default();
+                // SAFETY: `get_state` is `XInputGetState` from a loaded XInput DLL; `st` is valid for writes.
+                let rc = unsafe { get_state(slot as u32, &mut st) };
+                let next = (rc == 0).then_some(PadSnapshot {
+                    buttons: st.gamepad.buttons,
+                    lt: st.gamepad.left_trigger,
+                    rt: st.gamepad.right_trigger,
+                    lx: st.gamepad.thumb_lx,
+                    ly: st.gamepad.thumb_ly,
+                    rx: st.gamepad.thumb_rx,
+                    ry: st.gamepad.thumb_ry,
+                });
+                for line in tracker.update(ms, "xinput", slot, next) {
+                    write_line(w, &line);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn tracker_emits_connect_state_and_disconnect_edges_only() {
+            let mut t = Tracker::default();
+            assert!(t.update(1, "xinput", 0, None).is_empty());
+
+            let connected = t.update(10, "xinput", 0, Some(PadSnapshot::default()));
+            assert_eq!(connected, vec![r#"{"ms":10,"event":"connected","api":"xinput","slot":0}"#]);
+
+            // Unchanged neutral state produces no noise.
+            assert!(t.update(20, "xinput", 0, Some(PadSnapshot::default())).is_empty());
+
+            // Pressing A (0x1000) emits a state line.
+            let pressed = PadSnapshot { buttons: 0x1000, lt: 128, ..Default::default() };
+            let lines = t.update(30, "xinput", 0, Some(pressed));
+            assert_eq!(
+                lines,
+                vec![r#"{"ms":30,"event":"state","api":"xinput","slot":0,"buttons":4096,"lt":128,"rt":0,"lx":0,"ly":0,"rx":0,"ry":0}"#]
+            );
+
+            // Holding the same state produces no duplicate line.
+            assert!(t.update(40, "xinput", 0, Some(pressed)).is_empty());
+
+            // Releasing returns to neutral.
+            let released = t.update(50, "xinput", 0, Some(PadSnapshot::default()));
+            assert_eq!(
+                released,
+                vec![r#"{"ms":50,"event":"state","api":"xinput","slot":0,"buttons":0,"lt":0,"rt":0,"lx":0,"ly":0,"rx":0,"ry":0}"#]
+            );
+
+            // Disconnecting emits a disconnected event.
+            let gone = t.update(60, "xinput", 0, None);
+            assert_eq!(gone, vec![r#"{"ms":60,"event":"disconnected","api":"xinput","slot":0}"#]);
+        }
+
+        #[test]
+        fn tracker_emits_initial_non_neutral_state_on_connect() {
+            let mut t = Tracker::default();
+            let held = PadSnapshot { buttons: 0x2000, ..Default::default() };
+            let lines = t.update(5, "xinput", 2, Some(held));
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0], r#"{"ms":5,"event":"connected","api":"xinput","slot":2}"#);
+            assert!(lines[1].contains(r#""buttons":8192"#));
         }
     }
 }

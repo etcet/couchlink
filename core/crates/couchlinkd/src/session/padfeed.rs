@@ -419,6 +419,66 @@ pub fn publish(device_id: &str, state: PadState) {
     }
 }
 
+fn neutral_output() -> Output {
+    Output {
+        lx: 0.0,
+        ly: 0.0,
+        rx: 0.0,
+        ry: 0.0,
+        lt: 0.0,
+        rt: 0.0,
+        buttons: Vec::new(),
+        keys: Vec::new(),
+        mouse: Vec::new(),
+        layer: None,
+        mx: 0.0,
+        my: 0.0,
+    }
+}
+
+/// Evaluates `e.samples` (must be non-empty) through the seat's profile, recording any kbm changes.
+fn apply_merged_samples(e: &mut Entry, profiles: &[Profile], now: u64, kbm: &mut Vec<(String, Vec<super::rawkbm::Input>)>) -> PadState {
+    let mut ids: Vec<&String> = e.samples.keys().collect();
+    ids.sort();
+    let merged = merge_samples(&ids.iter().filter_map(|k| e.samples.get(*k)).collect::<Vec<_>>());
+    let profile = e.seat.and_then(|s| profiles.get(s));
+    match profile {
+        Some(p) => {
+            let out = process(p, &mut e.state, now, &merged);
+            if let Some(name) = &e.kbm {
+                let dt = now.saturating_sub(e.last_ms).min(100) as f32 / 1000.0;
+                let changes = kbm_changes(&out, &e.keys, &e.mouse, dt, &mut e.rest);
+                e.keys = out.keys.clone();
+                e.mouse = out.mouse.clone();
+                if !changes.is_empty() {
+                    kbm.push((name.clone(), changes));
+                }
+            }
+            e.last_ms = now;
+            PadState::from_output(&out)
+        }
+        None => PadState::from_sample(&merged),
+    }
+}
+
+/// Releases any held profile-mapped keys/mouse, clears activator state and residual mouse delta, and drains rumble.
+fn release_entry_state(e: &mut Entry, kbm: &mut Vec<(String, Vec<super::rawkbm::Input>)>) {
+    if let Some(name) = &e.kbm {
+        if !e.keys.is_empty() || !e.mouse.is_empty() {
+            let mut zero_rest = (0.0, 0.0);
+            let changes = kbm_changes(&neutral_output(), &e.keys, &e.mouse, 0.0, &mut zero_rest);
+            if !changes.is_empty() {
+                kbm.push((name.clone(), changes));
+            }
+        }
+    }
+    e.keys.clear();
+    e.mouse.clear();
+    e.rest = (0.0, 0.0);
+    e.state = ProcState::new();
+    let _ = e.feed.take_rumble();
+}
+
 /// Publishes one sample of a device to every seat feed that uses it, through each seat's profile. Call it every sample.
 pub fn publish_sample(device_id: &str, sample: &InputSample) {
     let now = STARTED.elapsed().as_millis() as u64;
@@ -432,28 +492,7 @@ pub fn publish_sample(device_id: &str, sample: &InputSample) {
     for e in entries.iter_mut().filter(|e| e.devices.iter().any(|d| d == device_id)) {
         // A seat with several controllers plays them as one: the latest sample of each, merged.
         e.samples.insert(device_id.to_string(), sample.clone());
-        let mut ids: Vec<&String> = e.samples.keys().collect();
-        ids.sort();
-        let merged = merge_samples(&ids.iter().filter_map(|k| e.samples.get(*k)).collect::<Vec<_>>());
-        let sample = &merged;
-        let profile = e.seat.and_then(|s| profiles.get(s));
-        let state = match profile {
-            Some(p) => {
-                let out = process(p, &mut e.state, now, sample);
-                if let Some(name) = &e.kbm {
-                    let dt = now.saturating_sub(e.last_ms).min(100) as f32 / 1000.0;
-                    let changes = kbm_changes(&out, &e.keys, &e.mouse, dt, &mut e.rest);
-                    e.keys = out.keys.clone();
-                    e.mouse = out.mouse.clone();
-                    if !changes.is_empty() {
-                        kbm.push((name.clone(), changes));
-                    }
-                }
-                e.last_ms = now;
-                PadState::from_output(&out)
-            }
-            None => PadState::from_sample(sample),
-        };
+        let state = apply_merged_samples(e, profiles, now, &mut kbm);
         if !e.feed.is_connected() {
             e.feed.set_connected(true);
         }
@@ -477,45 +516,109 @@ pub fn publish_sample(device_id: &str, sample: &InputSample) {
 /// follows the controller the player has now, or shows none when they have none. A feed whose controller stays is left
 /// as it is.
 pub fn reassign(seats: &[Vec<String>]) {
+    reassign_with_reservations(seats, &[]);
+}
+
+/// Like [`reassign`], keeping a seat's feed connected at neutral when `reserved[seat]` is true (the player's
+/// controller disconnected mid-session and may return), while unplugging seats that explicitly have no controllers
+/// and no active reservation.
+pub fn reassign_with_reservations(seats: &[Vec<String>], reserved: &[bool]) {
+    let now = STARTED.elapsed().as_millis() as u64;
     let mut reg = registry();
-    let Registry { entries, latest, .. } = &mut *reg;
+    let Registry { entries, latest, profiles, .. } = &mut *reg;
+    let mut kbm: Vec<(String, Vec<super::rawkbm::Input>)> = Vec::new();
     for e in entries.iter_mut() {
         let Some(seat) = e.seat else { continue };
-        let now = seats.get(seat).map(|d| feed_devices(d)).unwrap_or_default();
-        if e.devices == now {
+        let now_devices = seats.get(seat).map(|d| feed_devices(d)).unwrap_or_default();
+        let is_reserved = reserved.get(seat).copied().unwrap_or(false);
+        if e.devices == now_devices {
+            if e.devices.is_empty() && !is_reserved && e.feed.is_connected() {
+                release_entry_state(e, &mut kbm);
+                e.feed.write_state(&PadState::default().feed_state());
+                e.feed.set_connected(false);
+            }
             continue;
         }
-        e.devices = now;
-        e.samples.clear();
-        e.state = ProcState::new();
-        e.keys.clear();
-        e.mouse.clear();
-        match latest_of(latest, &e.devices) {
-            Some(state) => {
+        e.devices = now_devices;
+        e.samples.retain(|d, _| e.devices.contains(d));
+        if !e.samples.is_empty() {
+            let state = apply_merged_samples(e, profiles, now, &mut kbm);
+            if !e.feed.is_connected() {
                 e.feed.set_connected(true);
-                e.feed.write_state(&state.feed_state());
             }
-            None => e.feed.set_connected(false),
+            e.feed.write_state(&state.feed_state());
+        } else if !e.devices.is_empty() {
+            release_entry_state(e, &mut kbm);
+            e.feed.set_connected(true);
+            let state = latest_of(latest, &e.devices).unwrap_or_default();
+            e.feed.write_state(&state.feed_state());
+        } else {
+            release_entry_state(e, &mut kbm);
+            e.feed.write_state(&PadState::default().feed_state());
+            if !is_reserved {
+                e.feed.set_connected(false);
+            }
         }
+    }
+    drop(reg);
+    for (name, inputs) in kbm {
+        super::rawkbm::push_pad(&name, &inputs);
     }
 }
 
-/// The device went away: its seat's game sees the pad as disconnected until `publish` is called again.
+/// The device went away: surviving controllers in a merged seat keep playing through the seat's profile; when a
+/// running seat loses its last controller, its feed stays connected at neutral with held keys/mouse and activator
+/// state released cleanly.
 pub fn disconnect(device_id: &str) {
+    let now = STARTED.elapsed().as_millis() as u64;
     let mut reg = registry();
     reg.latest.remove(device_id);
-    let Registry { entries, latest, sends, .. } = &mut *reg;
+    let Registry { entries, latest, profiles, sends, .. } = &mut *reg;
+    let mut kbm: Vec<(String, Vec<super::rawkbm::Input>)> = Vec::new();
     for w in sends.iter_mut().filter(|w| w.devices.iter().any(|d| d == device_id)) {
         w.samples.remove(device_id);
-        w.pad.submit(&latest_of(latest, &w.devices).unwrap_or_default());
+        w.rumble_for.retain(|d| d != device_id);
+        if !w.samples.is_empty() {
+            let mut ids: Vec<&String> = w.samples.keys().collect();
+            ids.sort();
+            let merged = merge_samples(&ids.iter().filter_map(|k| w.samples.get(*k)).collect::<Vec<_>>());
+            let state = played(profiles.get(w.seat), &mut w.state, now, &merged);
+            w.pad.submit(&state);
+        } else if let Some(state) = latest_of(latest, &w.devices) {
+            w.state = ProcState::new();
+            w.pad.submit(&state);
+        } else {
+            w.state = ProcState::new();
+            w.rumble = (0, 0);
+            w.rumble_for.clear();
+            w.pad.submit(&PadState::default());
+        }
     }
     for e in entries.iter_mut().filter(|e| e.devices.iter().any(|d| d == device_id)) {
         e.samples.remove(device_id);
-        // The seat's other controllers go on playing; the feed shows unplugged when none is left.
-        match latest_of(latest, &e.devices) {
-            Some(state) => e.feed.write_state(&state.feed_state()),
-            None => e.feed.set_connected(false),
+        if !e.samples.is_empty() {
+            let state = apply_merged_samples(e, profiles, now, &mut kbm);
+            if !e.feed.is_connected() {
+                e.feed.set_connected(true);
+            }
+            e.feed.write_state(&state.feed_state());
+        } else if let Some(state) = latest_of(latest, &e.devices) {
+            release_entry_state(e, &mut kbm);
+            if !e.feed.is_connected() {
+                e.feed.set_connected(true);
+            }
+            e.feed.write_state(&state.feed_state());
+        } else {
+            release_entry_state(e, &mut kbm);
+            e.feed.write_state(&PadState::default().feed_state());
+            if e.seat.is_none() {
+                e.feed.set_connected(false);
+            }
         }
+    }
+    drop(reg);
+    for (name, inputs) in kbm {
+        super::rawkbm::push_pad(&name, &inputs);
     }
 }
 
@@ -779,5 +882,132 @@ mod tests {
         let e = reg.entries.iter().find(|e| e.devices.len() == 2 && e.devices[0] == "pad:merge-a").unwrap();
         assert!(e.feed.is_connected(), "one controller going away leaves the other");
         assert_eq!(e.feed.read_state().0.buttons, xb::B);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn last_source_disconnect_keeps_seat_feed_connected_at_neutral() {
+        let _lock = profiles_lock();
+        set_profiles(&[]);
+        let pid = std::process::id();
+        let name = format!("Local\\couchlink-pad-test-cont-{pid}");
+        let g = attach_for_seat(&name, &["pad:cont-1".to_string()], Some(0), None, None).unwrap();
+        let held = InputSample { buttons: vec![Button::South], lx: 0.75, rt: 1.0, ..InputSample::neutral() };
+        publish_sample("pad:cont-1", &held);
+        {
+            let reg = registry();
+            let e = reg.entries.iter().find(|e| e.id == g.id).unwrap();
+            assert!(e.feed.is_connected());
+            assert_eq!(e.feed.read_state().0.buttons, xb::A);
+        }
+        disconnect("pad:cont-1");
+        {
+            let reg = registry();
+            let e = reg.entries.iter().find(|e| e.id == g.id).unwrap();
+            assert!(e.feed.is_connected(), "seat feed stays connected on cable drop");
+            assert_eq!(e.feed.read_state().0, FeedState::default(), "and immediately writes neutral state");
+        }
+        // Reserved seat stays connected through reassign_with_reservations; clearing the reservation unplugs it.
+        reassign_with_reservations(&[vec![]], &[true]);
+        {
+            let reg = registry();
+            let e = reg.entries.iter().find(|e| e.id == g.id).unwrap();
+            assert!(e.feed.is_connected(), "reserved seat stays connected");
+            assert_eq!(e.feed.read_state().0, FeedState::default());
+        }
+        reassign_with_reservations(&[vec![]], &[false]);
+        {
+            let reg = registry();
+            let e = reg.entries.iter().find(|e| e.id == g.id).unwrap();
+            assert!(!e.feed.is_connected(), "unreserved empty seat unplugs");
+        }
+        drop(g);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disconnect_releases_profile_kbm_and_clears_activator_state() {
+        let _l = profiles_lock();
+        let _reg = super::super::rawkbm::test_lock();
+        let prof = Profile::from_value(&serde_json::json!({
+            "id": "dc-kbm",
+            "name": "DC KBM",
+            "buttons": {
+                "south": {"type": "key", "value": "E"},
+                "east": {"type": "mouse", "value": "left"},
+                "west": {"type": "pad", "value": "north", "how": "toggle"}
+            }
+        }))
+        .unwrap();
+        let default = couchlink_core::profile::builtin("default").unwrap();
+        set_profiles(&[default.clone(), default, prof]);
+        let pid = std::process::id();
+        let kbm_name = super::super::rawkbm::feed_name(format!("dckbm{pid}"), 2);
+        let kbm = super::super::rawkbm::attach_pad(&kbm_name, None).unwrap();
+        let g = attach_for_seat(&feed_name(format!("dckbm{pid}"), 2), &["pad:dc-kbm".to_string()], Some(2), Some(kbm.name()), None).unwrap();
+        let before = super::super::rawkbm::feed_head(&kbm_name).unwrap();
+
+        let held = InputSample { buttons: vec![Button::South, Button::East, Button::West], ..InputSample::neutral() };
+        publish_sample("pad:dc-kbm", &held);
+        assert_eq!(super::super::rawkbm::feed_head(&kbm_name).unwrap(), before + 2, "key E down and mouse left down");
+        {
+            let reg = registry();
+            let e = reg.entries.iter().find(|e| e.id == g.id).unwrap();
+            assert_eq!(e.feed.read_state().0.buttons, xb::Y, "toggle latched north (Y)");
+        }
+
+        disconnect("pad:dc-kbm");
+        assert_eq!(super::super::rawkbm::feed_head(&kbm_name).unwrap(), before + 4, "key E up and mouse left up emitted on disconnect");
+        {
+            let reg = registry();
+            let e = reg.entries.iter().find(|e| e.id == g.id).unwrap();
+            assert!(e.feed.is_connected());
+            assert_eq!(e.feed.read_state().0, FeedState::default());
+            assert!(e.keys.is_empty() && e.mouse.is_empty());
+        }
+        // A neutral sample after reconnect must not resurrect the old toggle state.
+        publish_sample("pad:dc-kbm", &InputSample::neutral());
+        {
+            let reg = registry();
+            let e = reg.entries.iter().find(|e| e.id == g.id).unwrap();
+            assert_eq!(e.feed.read_state().0.buttons, 0, "activator ProcState was reset on disconnect");
+        }
+        drop((g, kbm));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn partial_detach_in_merged_seat_keeps_applying_profile() {
+        let _lock = profiles_lock();
+        let remap = Profile::from_value(&serde_json::json!({
+            "id": "merge-remap",
+            "name": "Merge Remap",
+            "buttons": {
+                "east": {"type": "pad", "value": "west"}
+            }
+        }))
+        .unwrap();
+        set_profiles(&[remap]);
+        let pid = std::process::id();
+        let name = format!("Local\\couchlink-pad-test-merge-prof-{pid}");
+        let devices = ["pad:mp-a".to_string(), "pad:mp-b".to_string()];
+        let g = attach_for_seat(&name, &devices, Some(0), None, None).unwrap();
+        let sa = InputSample { buttons: vec![Button::South], ..InputSample::neutral() };
+        let sb = InputSample { buttons: vec![Button::East], ..InputSample::neutral() };
+        publish_sample("pad:mp-a", &sa);
+        publish_sample("pad:mp-b", &sb);
+        {
+            let reg = registry();
+            let e = reg.entries.iter().find(|e| e.id == g.id).unwrap();
+            assert_eq!(e.feed.read_state().0.buttons, xb::A | xb::X, "East is remapped to West (X)");
+        }
+        disconnect("pad:mp-a");
+        {
+            let reg = registry();
+            let e = reg.entries.iter().find(|e| e.id == g.id).unwrap();
+            assert!(e.feed.is_connected());
+            assert_eq!(e.feed.read_state().0.buttons, xb::X, "surviving pad still goes through the seat profile (not raw B)");
+        }
+        drop(g);
     }
 }

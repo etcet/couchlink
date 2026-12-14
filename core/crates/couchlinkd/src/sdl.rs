@@ -86,6 +86,21 @@ pub enum SdlCmd {
     Subscribe(bool),
     /// Press and release a button on a virtual pad.
     DebugPress { id: u32, button: Button },
+    /// Set held buttons, sticks and triggers on a virtual pad.
+    DebugPadState {
+        id: u32,
+        buttons: Vec<Button>,
+        lx: f32,
+        ly: f32,
+        rx: f32,
+        ry: f32,
+        lt: f32,
+        rt: f32,
+    },
+    /// Detach a virtual pad so SDL fires `GamepadRemoved`.
+    DebugDetachPad { id: u32 },
+    /// Attach a new virtual pad with an optional serial and name.
+    DebugAttachPad { serial: Option<String>, name: Option<String> },
     Shutdown,
 }
 
@@ -186,6 +201,10 @@ struct Worker {
     batteries: HashMap<u32, (Option<u8>, bool)>,
     /// Virtual joystick handles (dev mode), keyed by instance id.
     virtuals: HashMap<u32, *mut sj::SDL_Joystick>,
+    /// Optional test serial numbers assigned to virtual pads (dev mode), keyed by instance id.
+    virtual_serials: HashMap<u32, String>,
+    /// Next counter for virtual pad product ids and default names.
+    next_virtual: u32,
     subscribed: bool,
     releases: Vec<PendingRelease>,
     presses: Vec<PendingPress>,
@@ -229,6 +248,8 @@ impl Worker {
             pads: HashMap::new(),
             batteries: HashMap::new(),
             virtuals: HashMap::new(),
+            virtual_serials: HashMap::new(),
+            next_virtual: 1,
             subscribed: false,
             releases: Vec::new(),
             presses: Vec::new(),
@@ -238,14 +259,17 @@ impl Worker {
             combo_since: HashMap::new(),
             off_since: HashMap::new(),
         };
-        for n in 0..virtual_pads {
-            w.attach_virtual(n + 1)?;
+        for _ in 0..virtual_pads {
+            w.attach_virtual(None, None)?;
         }
         Ok(w)
     }
 
-    fn attach_virtual(&mut self, n: u32) -> Result<(), String> {
-        let name = CString::new(format!("Couchlink Virtual Pad {n}")).expect("no nul");
+    fn attach_virtual(&mut self, custom_name: Option<String>, serial: Option<String>) -> Result<u32, String> {
+        let n = self.next_virtual;
+        self.next_virtual = self.next_virtual.wrapping_add(1).max(1);
+        let label = custom_name.filter(|s| !s.is_empty()).unwrap_or_else(|| format!("Couchlink Virtual Pad {n}"));
+        let name = CString::new(label).map_err(|_| "virtual pad name cannot contain NUL".to_string())?;
         let mut desc = sj::SDL_VirtualJoystickDesc::new();
         desc.r#type = sj::SDL_JoystickType::GAMEPAD.0 as u16;
         desc.naxes = VIRTUAL_AXES;
@@ -267,7 +291,10 @@ impl Worker {
             return Err(format!("cannot open virtual pad: {}", sdl3::get_error()));
         }
         self.virtuals.insert(id.0, joy);
-        Ok(())
+        if let Some(s) = serial.filter(|s| !s.is_empty()) {
+            self.virtual_serials.insert(id.0, s);
+        }
+        Ok(id.0)
     }
 
     fn run(&mut self, cmds: std_mpsc::Receiver<SdlCmd>) {
@@ -374,6 +401,51 @@ impl Worker {
                     }
                 }
             }
+            SdlCmd::DebugPadState { id, buttons, lx, ly, rx, ry, lt, rt } => {
+                self.releases.retain(|r| r.id != id);
+                self.presses.retain(|p| p.id != id);
+                if let Some(joy) = self.virtuals.get(&id).copied() {
+                    let stick_val = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    let trig_val = |v: f32, btn: Button| {
+                        if buttons.contains(&btn) && v <= 0.0 {
+                            32767
+                        } else {
+                            (v.clamp(0.0, 1.0) * 32767.0).round() as i16
+                        }
+                    };
+                    // SAFETY: `joy` is an open virtual joystick owned by the worker.
+                    unsafe {
+                        sj::SDL_SetJoystickVirtualAxis(joy, 0, stick_val(lx));
+                        sj::SDL_SetJoystickVirtualAxis(joy, 1, stick_val(ly));
+                        sj::SDL_SetJoystickVirtualAxis(joy, 2, stick_val(rx));
+                        sj::SDL_SetJoystickVirtualAxis(joy, 3, stick_val(ry));
+                        sj::SDL_SetJoystickVirtualAxis(joy, 4, trig_val(lt, Button::LeftTrigger));
+                        sj::SDL_SetJoystickVirtualAxis(joy, 5, trig_val(rt, Button::RightTrigger));
+                    }
+                    for b in Button::ALL {
+                        if matches!(b, Button::LeftTrigger | Button::RightTrigger) {
+                            continue;
+                        }
+                        set_virtual_button(joy, b, buttons.contains(&b));
+                    }
+                }
+            }
+            SdlCmd::DebugDetachPad { id } => {
+                self.releases.retain(|r| r.id != id);
+                self.presses.retain(|p| p.id != id);
+                self.led_restores.retain(|r| r.id != id);
+                self.virtual_serials.remove(&id);
+                if let Some(joy) = self.virtuals.remove(&id) {
+                    // SAFETY: `joy` came from SDL_OpenJoystick and `id` is a virtual joystick we attached.
+                    unsafe {
+                        sj::SDL_CloseJoystick(joy);
+                        sj::SDL_DetachVirtualJoystick(sj::SDL_JoystickID(id));
+                    }
+                }
+            }
+            SdlCmd::DebugAttachPad { serial, name } => {
+                let _ = self.attach_virtual(name, serial);
+            }
         }
         true
     }
@@ -421,7 +493,11 @@ impl Worker {
             Event::GamepadAdded { which, .. } => self.open_pad(which),
             Event::GamepadRemoved { which, .. } => {
                 let id = which.raw();
-                self.virtuals.remove(&id);
+                if let Some(joy) = self.virtuals.remove(&id) {
+                    // SAFETY: `joy` came from `SDL_OpenJoystick` and is closed once.
+                    unsafe { sj::SDL_CloseJoystick(joy) };
+                }
+                self.virtual_serials.remove(&id);
                 if self.pads.remove(&id).is_some() {
                     crate::session::hook::set_xinput_slot(id, None);
                     crate::session::hook::set_pad_path(id, None);
@@ -479,10 +555,12 @@ impl Worker {
             charging,
             can_turn_off: target.is_some(),
             is_virtual,
-            lasting_key: pad
-                .serial_number()
+            lasting_key: self
+                .virtual_serials
+                .get(&id)
                 .filter(|s| !s.is_empty())
                 .map(|s| format!("serial:{s}"))
+                .or_else(|| pad.serial_number().filter(|s| !s.is_empty()).map(|s| format!("serial:{s}")))
                 .or_else(|| pad.path().filter(|p| !p.is_empty()).map(|p| format!("path:{p}")))
                 .unwrap_or_else(|| "unknown".to_string()),
         };

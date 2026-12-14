@@ -29,6 +29,26 @@ impl fmt::Display for SeatError {
 
 impl std::error::Error for SeatError {}
 
+/// True when `key` is a confident hardware identifier suitable for automatic mid-session rebind:
+/// a non-empty, non-all-zero `serial:` key, or a non-XInput-slot `path:` key.
+pub fn is_confident_key(key: &str) -> bool {
+    if let Some(serial) = key.strip_prefix("serial:") {
+        let s = serial.trim();
+        !s.is_empty() && s.chars().any(|c| c != '0' && c != '-' && c != ':' && c != ' ')
+    } else if let Some(path) = key.strip_prefix("path:") {
+        let p = path.trim();
+        !p.is_empty() && !p.to_ascii_lowercase().starts_with("xinput#")
+    } else {
+        false
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeatReservation {
+    seat: usize,
+    key: Option<String>,
+}
+
 /// Owns the device list and the seat slots. A seat keeps its slot (and
 /// name) when its last device is unplugged; it only goes away through `leave`
 /// or when `assign` moves its last device elsewhere.
@@ -36,6 +56,7 @@ impl std::error::Error for SeatError {}
 pub struct SeatManager {
     devices: Vec<Device>,
     seats: [Option<Seat>; MAX_SEATS],
+    reservations: Vec<SeatReservation>,
 }
 
 impl SeatManager {
@@ -135,12 +156,71 @@ impl SeatManager {
         }
     }
 
-    /// First seat that exists but has no devices (left behind by an unplug),
-    /// otherwise the first free slot.
+    /// Record a per-source reservation for `seat` when a seated controller disconnects mid-session.
+    pub fn reserve_seat(&mut self, seat: usize, key: Option<String>) {
+        if seat < MAX_SEATS {
+            self.reservations.push(SeatReservation { seat, key });
+        }
+    }
+
+    /// Clear all active session reservations (for example when a session ends).
+    pub fn clear_reservations(&mut self) {
+        self.reservations.clear();
+    }
+
+    /// Clear all active reservations belonging to `seat`.
+    pub fn clear_seat_reservations(&mut self, seat: usize) {
+        self.reservations.retain(|r| r.seat != seat);
+    }
+
+    /// True while `seat` has at least one active disconnected-source reservation.
+    pub fn has_reservation(&self, seat: usize) -> bool {
+        self.reservations.iter().any(|r| r.seat == seat)
+    }
+
+    /// Per-seat reservation flags, indexed by seat.
+    pub fn reserved_seats(&self) -> [bool; MAX_SEATS] {
+        std::array::from_fn(|i| self.has_reservation(i))
+    }
+
+    /// Automatically rebind a newly connected, unseated `device` to a reserved seat when `key` is a
+    /// confident hardware identifier, matches exactly one reservation, and no other connected device
+    /// already reports the same key. Returns the rebound seat on success.
+    pub fn try_rebind<'a>(&mut self, device: &str, key: &str, other_connected_keys: impl IntoIterator<Item = &'a str>) -> Option<usize> {
+        if self.device(device).is_none() || self.seat_of(device).is_some() || !is_confident_key(key) {
+            return None;
+        }
+        if other_connected_keys.into_iter().any(|k| k == key) {
+            return None;
+        }
+        let mut matched = None;
+        for (i, r) in self.reservations.iter().enumerate() {
+            if r.key.as_deref() == Some(key) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(i);
+            }
+        }
+        let idx = matched?;
+        let seat = self.reservations[idx].seat;
+        if self.assign_internal(device, seat).is_ok() {
+            self.reservations.remove(idx);
+            Some(seat)
+        } else {
+            None
+        }
+    }
+
+    /// First unreserved seat that exists with no devices, then first unreserved free slot;
+    /// falls back to a reserved empty seat only when no other free seat exists.
     fn seat_to_fill(&self) -> Option<usize> {
         self.seats
             .iter()
-            .position(|s| s.as_ref().is_some_and(|s| s.devices.is_empty()))
+            .enumerate()
+            .position(|(i, s)| s.as_ref().is_some_and(|s| s.devices.is_empty()) && !self.has_reservation(i))
+            .or_else(|| self.seats.iter().enumerate().position(|(i, s)| s.is_none() && !self.has_reservation(i)))
+            .or_else(|| self.seats.iter().position(|s| s.as_ref().is_some_and(|s| s.devices.is_empty())))
             .or_else(|| self.seats.iter().position(Option::is_none))
     }
 
@@ -162,6 +242,7 @@ impl SeatManager {
             return Ok(idx);
         }
         let idx = self.seat_to_fill().ok_or(SeatError::NoFreeSeat)?;
+        self.clear_seat_reservations(idx);
         self.seats[idx].get_or_insert_with(|| Self::new_seat(idx)).devices.push(device.to_string());
         self.sync_device_seats();
         Ok(idx)
@@ -185,6 +266,7 @@ impl SeatManager {
     pub fn leave(&mut self, seat: usize) -> Result<(), SeatError> {
         self.check_occupied(seat)?;
         self.seats[seat] = None;
+        self.clear_seat_reservations(seat);
         self.sync_device_seats();
         Ok(())
     }
@@ -199,6 +281,13 @@ impl SeatManager {
             return Ok(());
         }
         self.seats.swap(a, b);
+        for r in &mut self.reservations {
+            if r.seat == a {
+                r.seat = b;
+            } else if r.seat == b {
+                r.seat = a;
+            }
+        }
         for (idx, old) in [(a, b), (b, a)] {
             if let Some(seat) = self.seats[idx].as_mut() {
                 seat.color = SEAT_COLORS[idx].to_string();
@@ -213,7 +302,14 @@ impl SeatManager {
 
     /// Move a device into a seat, creating the seat if it is empty and removing
     /// the device from its old seat. An old seat left without devices is freed.
+    /// Explicit assignment clears any disconnected-source reservations on `seat`.
     pub fn assign(&mut self, device: &str, seat: usize) -> Result<(), SeatError> {
+        self.assign_internal(device, seat)?;
+        self.clear_seat_reservations(seat);
+        Ok(())
+    }
+
+    fn assign_internal(&mut self, device: &str, seat: usize) -> Result<(), SeatError> {
         Self::check_seat(seat)?;
         if self.device(device).is_none() {
             return Err(SeatError::UnknownDevice(device.to_string()));
@@ -230,6 +326,7 @@ impl SeatManager {
             };
             if emptied {
                 self.seats[o] = None;
+                self.clear_seat_reservations(o);
             }
         }
         self.seats[seat].get_or_insert_with(|| Self::new_seat(seat)).devices.push(device.to_string());
@@ -640,5 +737,103 @@ mod tests {
         assert_eq!(m.remove_device("pad:1"), None);
         assert!(m.device("pad:1").is_none());
         assert_eq!(m.remove_device("pad:1"), None);
+    }
+
+    #[test]
+    fn confident_key_classification() {
+        assert!(is_confident_key("serial:ABC123"));
+        assert!(is_confident_key("serial:0001"));
+        assert!(!is_confident_key("serial:"));
+        assert!(!is_confident_key("serial:   "));
+        assert!(!is_confident_key("serial:0"));
+        assert!(!is_confident_key("serial:00000000"));
+        assert!(!is_confident_key("serial:00:00:00:00:00:00"));
+        assert!(!is_confident_key("serial:00000000-0000-0000-0000-000000000000"));
+        assert!(is_confident_key("path:\\\\?\\hid#vid_054c&pid_0ce6#7&1234"));
+        assert!(!is_confident_key("path:"));
+        assert!(!is_confident_key("path:XInput#0"));
+        assert!(!is_confident_key("path:xinput#2"));
+        assert!(!is_confident_key("unknown"));
+        assert!(!is_confident_key(""));
+    }
+
+    #[test]
+    fn reservation_auto_rebinds_unique_confident_match_and_skips_ambiguous() {
+        let mut m = mgr(&[1, 2]);
+        m.join("pad:1").unwrap();
+        m.join("pad:2").unwrap();
+        assert_eq!(m.remove_device("pad:2"), Some(1));
+        m.reserve_seat(1, Some("serial:S2".into()));
+        assert!(m.has_reservation(1));
+
+        // Ambiguous / non-confident key does not rebind.
+        m.upsert_device(pad(3));
+        assert_eq!(m.try_rebind("pad:3", "unknown", std::iter::empty()), None);
+        assert_eq!(m.try_rebind("pad:3", "path:XInput#1", std::iter::empty()), None);
+        assert_eq!(m.seat_of("pad:3"), None);
+
+        // Connected duplicate key blocks auto-rebind.
+        assert_eq!(m.try_rebind("pad:3", "serial:S2", ["serial:S2"]), None);
+        assert_eq!(m.seat_of("pad:3"), None);
+
+        // Unique confident key rebinds back to seat 1 and consumes the reservation.
+        assert_eq!(m.try_rebind("pad:3", "serial:S2", ["serial:S1"]), Some(1));
+        assert_eq!(m.seat_of("pad:3"), Some(1));
+        assert!(!m.has_reservation(1));
+    }
+
+    #[test]
+    fn duplicate_reservations_for_same_key_are_ambiguous() {
+        let mut m = mgr(&[1, 2]);
+        m.join("pad:1").unwrap();
+        m.join("pad:2").unwrap();
+        m.remove_device("pad:1");
+        m.remove_device("pad:2");
+        m.reserve_seat(0, Some("serial:DUP".into()));
+        m.reserve_seat(1, Some("serial:DUP".into()));
+        m.upsert_device(pad(3));
+        assert_eq!(m.try_rebind("pad:3", "serial:DUP", std::iter::empty()), None);
+        assert_eq!(m.seat_of("pad:3"), None);
+    }
+
+    #[test]
+    fn join_does_not_steal_reserved_seat_when_free_seat_exists() {
+        let mut m = mgr(&[1, 2, 3]);
+        m.join("pad:1").unwrap();
+        m.join("pad:2").unwrap();
+        m.remove_device("pad:2");
+        m.reserve_seat(1, Some("serial:S2".into()));
+
+        // Seat 1 is empty but reserved; pad:3 should take free seat 2 instead of stealing seat 1.
+        assert_eq!(m.join("pad:3"), Ok(2));
+        assert!(m.has_reservation(1));
+        assert!(m.seats()[1].as_ref().unwrap().devices.is_empty());
+
+        // Explicit leave clears reservation; explicit assign clears target reservation; swap moves it.
+        m.swap(1, 3).unwrap();
+        assert!(!m.has_reservation(1) && m.has_reservation(3));
+        m.upsert_device(pad(4));
+        m.assign("pad:4", 3).unwrap();
+        assert!(!m.has_reservation(3));
+    }
+
+    #[test]
+    fn assign_clears_reservations_on_freed_source_seat() {
+        let mut m = mgr(&[1, 2]);
+        m.join("pad:1").unwrap();
+        m.assign("pad:2", 0).unwrap();
+        m.remove_device("pad:1");
+        m.reserve_seat(0, Some("serial:S1".into()));
+        assert!(m.has_reservation(0));
+
+        // Moving the last surviving device out frees seat 0 and clears its stale reservation.
+        m.assign("pad:2", 1).unwrap();
+        assert!(m.seats()[0].is_none());
+        assert!(!m.has_reservation(0));
+
+        // Reconnecting S1 must not resurrect the freed seat 0.
+        m.upsert_device(pad(3));
+        assert_eq!(m.try_rebind("pad:3", "serial:S1", std::iter::empty()), None);
+        assert!(m.seats()[0].is_none());
     }
 }

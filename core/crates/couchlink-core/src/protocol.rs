@@ -202,6 +202,35 @@ pub enum Command {
         device: String,
         button: Button,
     },
+    /// Dev only: sets the held buttons, sticks and triggers on a virtual pad (omitted fields default to neutral).
+    DebugPadState {
+        device: String,
+        #[serde(default)]
+        buttons: Vec<Button>,
+        #[serde(default)]
+        lx: f32,
+        #[serde(default)]
+        ly: f32,
+        #[serde(default)]
+        rx: f32,
+        #[serde(default)]
+        ry: f32,
+        #[serde(default)]
+        lt: f32,
+        #[serde(default)]
+        rt: f32,
+    },
+    /// Dev only: detaches a virtual pad so SDL fires a removal event.
+    DebugDetachPad {
+        device: String,
+    },
+    /// Dev only: attaches a new virtual pad with an optional serial and name.
+    DebugAttachPad {
+        #[serde(default)]
+        serial: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// Dev only: presses these keys (virtual key codes, held in order, let go in reverse) on a seated keyboard, as if
     /// typed on it (Shift+Tab for Steam's overlay, say).
     DebugKeys {
@@ -626,6 +655,22 @@ mod tests {
         assert_eq!(
             parse(json!({"id": 12, "cmd": "debug_press", "device": "pad:1", "button": "south"})).cmd,
             Command::DebugPress { device: "pad:1".into(), button: Button::South }
+        );
+        assert_eq!(
+            parse(json!({"id": 13, "cmd": "debug_pad_state", "device": "pad:1", "buttons": ["south"], "lx": 0.5})).cmd,
+            Command::DebugPadState { device: "pad:1".into(), buttons: vec![Button::South], lx: 0.5, ly: 0.0, rx: 0.0, ry: 0.0, lt: 0.0, rt: 0.0 }
+        );
+        assert_eq!(
+            parse(json!({"id": 14, "cmd": "debug_detach_pad", "device": "pad:1"})).cmd,
+            Command::DebugDetachPad { device: "pad:1".into() }
+        );
+        assert_eq!(
+            parse(json!({"id": 15, "cmd": "debug_attach_pad", "serial": "SIM-1"})).cmd,
+            Command::DebugAttachPad { serial: Some("SIM-1".into()), name: None }
+        );
+        assert_eq!(
+            parse(json!({"id": 16, "cmd": "debug_attach_pad"})).cmd,
+            Command::DebugAttachPad { serial: None, name: None }
         );
     }
 

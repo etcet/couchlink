@@ -54,6 +54,24 @@ fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
+fn read_trace(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .map(|t| t.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect())
+        .unwrap_or_default()
+}
+
+async fn wait_trace(path: &Path, within: Duration, pred: impl Fn(&[Value]) -> bool) -> Option<Vec<Value>> {
+    let end = Instant::now() + within;
+    while Instant::now() < end {
+        let events = read_trace(path);
+        if pred(&events) {
+            return Some(events);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
 fn read_status(path: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
@@ -189,8 +207,14 @@ pub async fn run(c: &mut Checks, fx: &Fixture) {
     with_helper["launch"]["first"] = json!({"exe": "testgame.exe", "args": format!("--listen {helper_port} --out \"$GAMEDIR/server.json\""), "wait": format!("port:{helper_port}")});
     with_helper["registry"] = json!([{"key": reg_key.replace('\\', "\\\\"), "name": "Flag", "type": "dword", "value": 1}]);
     std::fs::write(state.join("recipes").join("testgame-helper.json"), with_helper.to_string()).unwrap();
+    let mut with_trace: Value = serde_json::from_str(&std::fs::read_to_string(recipes_dir().join("testgame.json")).unwrap()).unwrap();
+    with_trace["id"] = json!("testgame-trace");
+    with_trace["game"] = json!("Couchlink test game with input trace");
+    let trace_args = format!("{} --trace-input \"$GAMEDIR/input.jsonl\"", with_trace["launch"]["args"].as_str().unwrap());
+    with_trace["launch"]["args"] = json!(trace_args);
+    std::fs::write(state.join("recipes").join("testgame-trace.json"), with_trace.to_string()).unwrap();
     std::fs::write(state.join("recipes").join("broken.json"), "{ nope").unwrap();
-    let games = json!({"testgame": game.display().to_string(), "testgame-helper": game.display().to_string()});
+    let games = json!({"testgame": game.display().to_string(), "testgame-helper": game.display().to_string(), "testgame-trace": game.display().to_string()});
     std::fs::write(state.join("games.json"), games.to_string()).unwrap();
 
     let recipes = recipes_dir();
@@ -354,6 +378,229 @@ pub async fn run(c: &mut Checks, fx: &Fixture) {
     c.check("the copies are kept for next time", inst.join("1").join("data").join("big.pak").is_file());
     let r = cl.request(json!({"cmd": "get_state"})).await;
     c.check("the daemon still answers", r["ok"] == true);
+
+    // ---- game-side input trace (per-seat XInput delivery and isolation) ----
+    #[cfg(windows)]
+    {
+        cl.backlog.clear();
+        let r = cl.request(json!({"cmd": "start_session", "recipe": "testgame-trace"})).await;
+        c.check("input trace: start_session accepted", r["ok"] == true);
+        let events = session_until(cl, Duration::from_secs(60), |e| e["state"] == "running" || e["state"] == "failed").await;
+        let last = events.last().cloned().unwrap_or(Value::Null);
+        c.check("input trace: session reaches running", last["state"] == "running");
+
+        let tinst = state.join("instances").join("testgame-trace");
+        let trace = |seat: usize| tinst.join(seat.to_string()).join("input.jsonl");
+        let slot0_connected = |ev: &[Value]| ev.iter().any(|e| e["event"] == "connected" && e["slot"] == 0);
+        let t0 = wait_trace(&trace(0), Duration::from_secs(15), slot0_connected).await;
+        let t1 = wait_trace(&trace(1), Duration::from_secs(15), slot0_connected).await;
+        c.check("input trace: both seats see XInput slot 0 connected", t0.is_some() && t1.is_some());
+
+        let gs = cl.request(json!({"cmd": "get_state"})).await;
+        let seat_pad = |seat: usize| -> Option<String> {
+            gs["state"]["seats"][seat]["devices"].as_array()?.iter().filter_map(Value::as_str).find(|d| d.starts_with("pad:")).map(str::to_string)
+        };
+        let (pad0, pad1) = (seat_pad(0), seat_pad(1));
+        c.check("input trace: both seats have an assigned pad", pad0.is_some() && pad1.is_some());
+
+        let saw_press_and_release = |ev: &[Value], bit: u64| -> bool {
+            let pressed = ev.iter().position(|e| e["event"] == "state" && e["slot"] == 0 && e["buttons"].as_u64().is_some_and(|b| b & bit != 0));
+            pressed.is_some_and(|i| ev[i + 1..].iter().any(|e| e["event"] == "state" && e["slot"] == 0 && e["buttons"].as_u64() == Some(0)))
+        };
+        let any_button = |ev: &[Value], bit: u64| -> bool {
+            ev.iter().any(|e| e["event"] == "state" && e["buttons"].as_u64().is_some_and(|b| b & bit != 0))
+        };
+        let only_slot_zero = |ev: &[Value]| -> bool {
+            ev.iter().filter(|e| e["event"] == "connected").all(|e| e["slot"] == 0)
+        };
+
+        let mut pressed_both = false;
+        if let (Some(p0), Some(p1)) = (pad0, pad1) {
+            // Press A (0x1000) on seat 0's pad: must reach seat 0 only.
+            cl.request(json!({"cmd": "debug_press", "device": p0, "button": "south"})).await;
+            let s0 = wait_trace(&trace(0), Duration::from_secs(10), |ev| saw_press_and_release(ev, 0x1000)).await;
+            c.check("input trace: seat 0 receives A press and release on slot 0", s0.is_some());
+
+            // Press B (0x2000) on seat 1's pad: must reach seat 1 only.
+            cl.request(json!({"cmd": "debug_press", "device": p1, "button": "east"})).await;
+            let s1 = wait_trace(&trace(1), Duration::from_secs(10), |ev| saw_press_and_release(ev, 0x2000)).await;
+            c.check("input trace: seat 1 receives B press and release on slot 0", s1.is_some());
+            pressed_both = true;
+        }
+
+        cl.backlog.clear();
+        let r = cl.request(json!({"cmd": "stop_session"})).await;
+        c.check("input trace: stop_session accepted", r["ok"] == true);
+        let events = session_until(cl, Duration::from_secs(60), |e| e["state"] == "idle" || e["state"] == "failed").await;
+        c.check("input trace: session ends idle", events.last().is_some_and(|e| e["state"] == "idle"));
+
+        if pressed_both {
+            // Check completed traces after both copies have exited so delayed writes cannot slip past.
+            let final_s0 = read_trace(&trace(0));
+            let final_s1 = read_trace(&trace(1));
+            c.check("input trace: seat 1 does not receive seat 0's A press", !any_button(&final_s1, 0x1000));
+            c.check("input trace: seat 0 does not receive seat 1's B press", !any_button(&final_s0, 0x2000));
+            c.check(
+                "input trace: neither seat sees XInput slots 1..=3 connected",
+                only_slot_zero(&final_s0) && only_slot_zero(&final_s1),
+            );
+        }
+
+        // ---- mid-session disconnect continuity, auto-rebind, ambiguity, and merged-seat partial detach ----
+        let gs = cl.request(json!({"cmd": "get_state"})).await;
+        let seat_pad_in = |st: &Value, seat: usize| -> Option<String> {
+            st["seats"][seat]["devices"].as_array()?.iter().filter_map(Value::as_str).find(|d| d.starts_with("pad:")).map(str::to_string)
+        };
+        let p0_id = seat_pad_in(&gs["state"], 0);
+        let old_p1_id = seat_pad_in(&gs["state"], 1);
+        let before_pads = pad_ids(&gs["state"]);
+
+        // Swap seat 1 to a virtual pad with a unique serial so auto-rebind can match it on return.
+        let r = cl.request(json!({"cmd": "debug_attach_pad", "serial": "RECON-SEAT1"})).await;
+        c.check("disconnect e2e: debug_attach_pad with serial accepted", r["ok"] == true);
+        let attached_state = cl
+            .state_where(Duration::from_secs(5), |s| pad_ids(s).iter().any(|id| !before_pads.contains(id)))
+            .await;
+        let p1_ser = attached_state
+            .as_ref()
+            .and_then(|s| pad_ids(s).into_iter().find(|id| !before_pads.contains(id)));
+        c.check("disconnect e2e: serialized virtual pad attached", p1_ser.is_some());
+
+        if let (Some(p0), Some(old_p1), Some(p1_ser)) = (p0_id, old_p1_id, p1_ser) {
+            let r = cl.request(json!({"cmd": "assign", "device": &p1_ser, "seat": 1})).await;
+            c.check("disconnect e2e: serialized pad assigned to seat 1", r["ok"] == true);
+            let r = cl.request(json!({"cmd": "debug_detach_pad", "device": &old_p1})).await;
+            c.check("disconnect e2e: old seat 1 pad detached", r["ok"] == true);
+            let _ = cl.state_where(Duration::from_secs(5), |s| !pad_ids(s).contains(&old_p1)).await;
+
+            // Remove traces from the earlier run so wait_trace only observes this session.
+            let _ = std::fs::remove_file(trace(0));
+            let _ = std::fs::remove_file(trace(1));
+
+            cl.backlog.clear();
+            let r = cl.request(json!({"cmd": "start_session", "recipe": "testgame-trace"})).await;
+            c.check("disconnect e2e: start_session accepted", r["ok"] == true);
+            let events = session_until(cl, Duration::from_secs(60), |e| e["state"] == "running" || e["state"] == "failed").await;
+            c.check("disconnect e2e: session reaches running", events.last().is_some_and(|e| e["state"] == "running"));
+
+            let t0 = wait_trace(&trace(0), Duration::from_secs(15), slot0_connected).await;
+            let t1 = wait_trace(&trace(1), Duration::from_secs(15), slot0_connected).await;
+            c.check("disconnect e2e: both seats see XInput slot 0 connected", t0.is_some() && t1.is_some());
+
+            let has_slot0_disconnect = |ev: &[Value]| -> bool {
+                ev.iter().any(|e| e["event"] == "disconnected" && e["slot"] == 0)
+            };
+
+            // 1. Hold A (0x1000) on seat 1, then detach seat 1's pad.
+            let r = cl.request(json!({"cmd": "debug_pad_state", "device": &p1_ser, "buttons": ["south"]})).await;
+            c.check("disconnect e2e: debug_pad_state hold A accepted", r["ok"] == true);
+            let held = wait_trace(&trace(1), Duration::from_secs(10), |ev| any_button(ev, 0x1000)).await;
+            c.check("disconnect e2e: seat 1 observes held A button", held.is_some());
+            let t1_before_detach = held.map(|v| v.len()).unwrap_or(0);
+
+            let r = cl.request(json!({"cmd": "debug_detach_pad", "device": &p1_ser})).await;
+            c.check("disconnect e2e: detach seat 1 pad accepted", r["ok"] == true);
+            let _ = cl.state_where(Duration::from_secs(5), |s| !pad_ids(s).contains(&p1_ser)).await;
+
+            let released = wait_trace(&trace(1), Duration::from_secs(10), |ev| {
+                ev.len() > t1_before_detach
+                    && ev[t1_before_detach..].iter().any(|e| e["event"] == "state" && e["slot"] == 0 && e["buttons"].as_u64() == Some(0))
+            })
+            .await;
+            c.check("disconnect e2e: seat 1 sees neutral release (buttons == 0) on detach", released.is_some());
+            c.check(
+                "disconnect e2e: seat 1 sees zero disconnected events on slot 0",
+                released.as_ref().is_some_and(|ev| !has_slot0_disconnect(ev)),
+            );
+
+            // Seat 0 continues receiving presses uninterrupted while seat 1 is disconnected.
+            let _ = cl.request(json!({"cmd": "debug_press", "device": &p0, "button": "west"})).await;
+            let s0_ok = wait_trace(&trace(0), Duration::from_secs(10), |ev| saw_press_and_release(ev, 0x4000)).await;
+            c.check("disconnect e2e: seat 0 keeps receiving input uninterrupted", s0_ok.is_some());
+
+            // 3. Reattach an unserialized (ambiguous) pad while seat 1 is reserved -> must stay unassigned.
+            let before_ambig = pad_ids(&cl.request(json!({"cmd": "get_state"})).await["state"]);
+            let r = cl.request(json!({"cmd": "debug_attach_pad"})).await;
+            c.check("disconnect e2e: attach unserialized pad accepted", r["ok"] == true);
+            let ambig_state = cl
+                .state_where(Duration::from_secs(5), |s| pad_ids(s).iter().any(|id| !before_ambig.contains(id)))
+                .await;
+            let p_ambig = ambig_state
+                .as_ref()
+                .and_then(|s| pad_ids(s).into_iter().find(|id| !before_ambig.contains(id)));
+            let ambig_unseated = ambig_state.as_ref().zip(p_ambig.as_ref()).is_some_and(|(s, id)| {
+                let dev_unseated = s["devices"].as_array().is_some_and(|a| a.iter().any(|d| d["id"] == *id && d["seat"].is_null()));
+                let seat1_empty = s["seats"][1]["devices"].as_array().is_some_and(Vec::is_empty);
+                dev_unseated && seat1_empty
+            });
+            c.check("disconnect e2e: unserialized pad stays unassigned and does not steal reserved seat 1", ambig_unseated);
+
+            // 2. Reattach a new virtual pad with the same serial -> auto-rebinds to seat 1 (no manual assign).
+            let t1_before_rebind = read_trace(&trace(1)).len();
+            let before_rebind = pad_ids(&cl.request(json!({"cmd": "get_state"})).await["state"]);
+            let r = cl.request(json!({"cmd": "debug_attach_pad", "serial": "RECON-SEAT1"})).await;
+            c.check("disconnect e2e: reattach matching serial accepted", r["ok"] == true);
+            let rebound_state = cl
+                .state_where(Duration::from_secs(5), |s| {
+                    s["seats"][1]["devices"]
+                        .as_array()
+                        .is_some_and(|devs| devs.iter().filter_map(Value::as_str).any(|d| !before_rebind.contains(&d.to_string())))
+                })
+                .await;
+            let p1_rebound = rebound_state
+                .as_ref()
+                .and_then(|s| seat_pad_in(s, 1))
+                .filter(|id| !before_rebind.contains(id) && *id != p1_ser);
+            c.check("disconnect e2e: matching serial auto-rebinds to seat 1 with new runtime id", p1_rebound.is_some());
+
+            if let Some(p1_new) = p1_rebound {
+                let _ = cl.request(json!({"cmd": "debug_press", "device": &p1_new, "button": "east"})).await;
+                let after_rebind = wait_trace(&trace(1), Duration::from_secs(10), |ev| {
+                    ev.len() > t1_before_rebind && saw_press_and_release(&ev[t1_before_rebind..], 0x2000)
+                })
+                .await;
+                c.check("disconnect e2e: rebound pad delivers fresh B press to seat 1", after_rebind.is_some());
+                c.check(
+                    "disconnect e2e: rebound pad does not replay old held A button",
+                    after_rebind.as_ref().is_some_and(|ev| !any_button(&ev[t1_before_rebind..], 0x1000)),
+                );
+
+                // 4. Merged seat: add the second pad to seat 1, detach the first, verify surviving pad keeps controlling seat 1.
+                if let Some(p_ambig) = p_ambig {
+                    let r = cl.request(json!({"cmd": "assign", "device": &p_ambig, "seat": 1})).await;
+                    c.check("disconnect e2e: merged seat second pad assigned", r["ok"] == true);
+                    let r = cl.request(json!({"cmd": "debug_detach_pad", "device": &p1_new})).await;
+                    c.check("disconnect e2e: merged seat first pad detached", r["ok"] == true);
+                    let _ = cl.state_where(Duration::from_secs(5), |s| !pad_ids(s).contains(&p1_new)).await;
+
+                    let t1_after_partial = read_trace(&trace(1)).len();
+                    let _ = cl.request(json!({"cmd": "debug_press", "device": &p_ambig, "button": "north"})).await;
+                    let after_partial = wait_trace(&trace(1), Duration::from_secs(10), |ev| {
+                        ev.len() > t1_after_partial && saw_press_and_release(&ev[t1_after_partial..], 0x8000)
+                    })
+                    .await;
+                    c.check("disconnect e2e: merged seat surviving pad keeps controlling seat 1", after_partial.is_some());
+                    c.check(
+                        "disconnect e2e: merged seat partial detach produces zero slot 0 disconnects",
+                        after_partial.as_ref().is_some_and(|ev| !has_slot0_disconnect(ev)),
+                    );
+                }
+            }
+
+            cl.backlog.clear();
+            let r = cl.request(json!({"cmd": "stop_session"})).await;
+            c.check("disconnect e2e: stop_session accepted", r["ok"] == true);
+            let events = session_until(cl, Duration::from_secs(60), |e| e["state"] == "idle" || e["state"] == "failed").await;
+            c.check("disconnect e2e: session ends idle", events.last().is_some_and(|e| e["state"] == "idle"));
+
+            let final_s0 = read_trace(&trace(0));
+            let final_s1 = read_trace(&trace(1));
+            c.check(
+                "disconnect e2e: final completed traces show zero slot 0 disconnects on either seat",
+                !has_slot0_disconnect(&final_s0) && !has_slot0_disconnect(&final_s1),
+            );
+        }
+    }
 
     // ---- a helper server and a registry edit ----
     cl.backlog.clear();

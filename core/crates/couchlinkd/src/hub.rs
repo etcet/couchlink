@@ -195,7 +195,7 @@ pub struct Hub {
     bluetooth: crate::bluetooth::Bluetooth,
     /// Pads that are virtual (debug_press only works on these).
     virtual_pads: HashSet<String>,
-    /// Each controller's lasting key (`PadInfo::lasting_key`); virtual pads have none.
+    /// Each controller's lasting key (`PadInfo::lasting_key`); used for session reservations (and `LastSetup` for non-virtual pads).
     pad_keys: HashMap<String, String>,
     /// The last game's setup while it can still come back: until the seats are changed by hand or a game starts.
     last_setup: Option<LastSetup>,
@@ -633,20 +633,25 @@ impl Hub {
         self.model.set_displays(list)
     }
 
-    fn changed(&mut self) {
-        if self.model.prune_screens() {
-            save_screens(self.model.screens());
-        }
+    fn sync_live_routing(&mut self) {
         self.apply_pad_seats();
         self.sync_windows_send();
         if self.session_info.active() {
             // Controllers, keyboards and mice moved while copies run go to their new player's copy straight away.
             let seats: Vec<Vec<String>> = self.model.seats.seats().iter().map(|s| s.as_ref().map(|s| s.devices.clone()).unwrap_or_default()).collect();
-            session::padfeed::reassign(&seats);
+            let reserved = self.model.seats.reserved_seats();
+            session::padfeed::reassign_with_reservations(&seats, &reserved);
             for seat in session::rawkbm::reassign(&seats) {
                 crate::logfile::write("warn", &format!("player {}'s copy started without a keyboard or mouse of its own; the one given to them now works from the next start", seat + 1));
             }
         }
+    }
+
+    fn changed(&mut self) {
+        if self.model.prune_screens() {
+            save_screens(self.model.screens());
+        }
+        self.sync_live_routing();
         self.broadcast_state();
     }
 
@@ -1138,6 +1143,35 @@ impl Hub {
                 self.sdl.send(SdlCmd::DebugPress { id, button });
                 Ok(none)
             }
+            Command::DebugPadState { device, buttons, lx, ly, rx, ry, lt, rt } => {
+                if !self.model.dev() {
+                    return Err("debug_pad_state needs couchlinkd --dev".to_string());
+                }
+                if !self.virtual_pads.contains(&device) {
+                    return Err(format!("{device} is not a virtual pad"));
+                }
+                let id = pad_number(&device).ok_or_else(|| format!("bad device id {device}"))?;
+                self.sdl.send(SdlCmd::DebugPadState { id, buttons, lx, ly, rx, ry, lt, rt });
+                Ok(none)
+            }
+            Command::DebugDetachPad { device } => {
+                if !self.model.dev() {
+                    return Err("debug_detach_pad needs couchlinkd --dev".to_string());
+                }
+                if !self.virtual_pads.contains(&device) {
+                    return Err(format!("{device} is not a virtual pad"));
+                }
+                let id = pad_number(&device).ok_or_else(|| format!("bad device id {device}"))?;
+                self.sdl.send(SdlCmd::DebugDetachPad { id });
+                Ok(none)
+            }
+            Command::DebugAttachPad { serial, name } => {
+                if !self.model.dev() {
+                    return Err("debug_attach_pad needs couchlinkd --dev".to_string());
+                }
+                self.sdl.send(SdlCmd::DebugAttachPad { serial, name });
+                Ok(none)
+            }
         }
     }
 
@@ -1357,6 +1391,7 @@ impl Hub {
         }
         if !info.active() {
             self.session_handle = None;
+            self.model.seats.clear_reservations();
             // The game a launcher started ends with the session that played it: the launcher sees it exit.
             if let Some(pid) = self.parked_game.take() {
                 // Nothing of the launcher's copy is left to bring back (it let go of everything): it ends with the session.
@@ -1497,6 +1532,7 @@ player {}: {}", s.seat + 1, s.error.as_deref().unwrap_or_default());
                     Some(_) => self.log(LogLevel::Warn, format!("{} disconnected while seated", dev.name)),
                     None => self.log(LogLevel::Info, format!("{} disconnected", dev.name)),
                 }
+                self.sync_live_routing();
                 self.broadcast_state();
             }
             RawKbmEvent::Press(id) => self.press_to_join(&id),
@@ -1521,6 +1557,7 @@ player {}: {}", s.seat + 1, s.error.as_deref().unwrap_or_default());
                     seat: None,
                 });
                 self.restore_setup();
+                self.sync_live_routing();
                 self.log(LogLevel::Info, format!("Controller connected from another PC: {name}"));
                 self.broadcast_state();
             }
@@ -1530,9 +1567,15 @@ player {}: {}", s.seat + 1, s.error.as_deref().unwrap_or_default());
                 self.applied.remove(&id);
                 self.procs.remove(&id);
                 match seat {
-                    Some(_) => self.log(LogLevel::Warn, format!("Controller disconnected: {} (on another PC)", dev.name)),
+                    Some(s) => {
+                        if self.session_info.active() {
+                            self.model.seats.reserve_seat(s, None);
+                        }
+                        self.log(LogLevel::Warn, format!("Controller disconnected: {} (on another PC)", dev.name));
+                    }
                     None => self.log(LogLevel::Info, format!("Controller disconnected: {}", dev.name)),
                 }
+                self.sync_live_routing();
                 self.broadcast_state();
             }
             NetMsg::PadPress(id) => self.press_to_join(&id),
@@ -1546,9 +1589,8 @@ player {}: {}", s.seat + 1, s.error.as_deref().unwrap_or_default());
         crate::netinput::sender::set_pad_info(info.id, &info.name, info.family);
         if info.is_virtual {
             self.virtual_pads.insert(id.clone());
-        } else {
-            self.pad_keys.insert(id.clone(), info.lasting_key.clone());
         }
+        self.pad_keys.insert(id.clone(), info.lasting_key.clone());
         let name = info.name.clone();
         self.model.seats.upsert_device(Device {
             id: id.clone(),
@@ -1561,8 +1603,24 @@ player {}: {}", s.seat + 1, s.error.as_deref().unwrap_or_default());
             can_turn_off: info.can_turn_off,
             seat: None,
         });
-        self.restore_setup();
-        self.apply_pad_seats();
+        if self.session_info.active() {
+            let other_keys: Vec<String> = self
+                .pad_keys
+                .iter()
+                .filter(|(d, _)| *d != &id)
+                .map(|(_, k)| k.clone())
+                .collect();
+            if let Some(seat) = self.model.seats.try_rebind(&id, &info.lasting_key, other_keys.iter().map(String::as_str)) {
+                let seat_name = self.model.seats.seats()[seat].as_ref().map(|s| s.name.clone()).unwrap_or_default();
+                self.sync_live_routing();
+                self.log(LogLevel::Info, format!("Controller reconnected: {name} ({seat_name})"));
+                self.broadcast_state();
+                return;
+            }
+        } else {
+            self.restore_setup();
+        }
+        self.sync_live_routing();
         self.log(LogLevel::Info, format!("Controller connected: {name}"));
         self.broadcast_state();
     }
@@ -1571,24 +1629,31 @@ player {}: {}", s.seat + 1, s.error.as_deref().unwrap_or_default());
         crate::netinput::sender::remove_pad(id);
         let dev_id = format!("pad:{id}");
         let Some(dev) = self.model.seats.device(&dev_id).cloned() else { return };
+        let key = self.pad_keys.get(&dev_id).cloned();
         let seat = self.model.seats.remove_device(&dev_id);
         self.virtual_pads.remove(&dev_id);
         self.pad_keys.remove(&dev_id);
         self.applied.remove(&dev_id);
+        self.procs.remove(&dev_id);
         match seat {
             Some(s) => {
+                if self.session_info.active() {
+                    self.model.seats.reserve_seat(s, key);
+                }
                 let name = self.model.seats.seats()[s].as_ref().map(|s| s.name.clone()).unwrap_or_default();
                 self.log(LogLevel::Warn, format!("Controller disconnected: {} ({name})", dev.name));
             }
             None => self.log(LogLevel::Info, format!("Controller disconnected: {}", dev.name)),
         }
+        self.sync_live_routing();
         self.broadcast_state();
     }
 
     /// Keeps who sits where with which devices, and the screens, for the next time Couchlink starts.
     fn remember_setup(&mut self) {
         let keys = &self.pad_keys;
-        if let Some(setup) = LastSetup::capture(&self.model.seats, self.model.screens(), |d| lasting_key(keys, &d.id)) {
+        let virtuals = &self.virtual_pads;
+        if let Some(setup) = LastSetup::capture(&self.model.seats, self.model.screens(), |d| lasting_key(keys, virtuals, &d.id)) {
             save_last_setup(&setup);
         }
         // From here on this run's own seats count.
@@ -1602,7 +1667,8 @@ player {}: {}", s.seat + 1, s.error.as_deref().unwrap_or_default());
             return;
         }
         let keys = &self.pad_keys;
-        if !setup.restore(&mut self.model.seats, |d| lasting_key(keys, &d.id)) {
+        let virtuals = &self.virtual_pads;
+        if !setup.restore(&mut self.model.seats, |d| lasting_key(keys, virtuals, &d.id)) {
             return;
         }
         self.model.restore_screens(setup.screens);
@@ -1615,10 +1681,26 @@ player {}: {}", s.seat + 1, s.error.as_deref().unwrap_or_default());
         if self.model.seats.seat_of(device).is_some() || self.model.seats.device(device).is_none() {
             return;
         }
-        match self.model.seats.join(device) {
+        let result = if self.session_info.active() {
+            // Mid-session, never spawn a new seat (no game copy exists for it):
+            // refill the first empty existing seat, or ignore if all active seats have devices.
+            let Some(seat) = self
+                .model
+                .seats
+                .seats()
+                .iter()
+                .position(|s| s.as_ref().is_some_and(|s| s.devices.is_empty()))
+            else {
+                return;
+            };
+            self.model.seats.assign(device, seat).map(|()| seat)
+        } else {
+            self.model.seats.join(device)
+        };
+        match result {
             Ok(seat) => {
                 self.last_setup = None;
-                self.apply_pad_seats();
+                self.sync_live_routing();
                 self.broadcast(&Event::Joined { seat, device: device.to_string() });
                 self.broadcast_state();
             }
@@ -1656,7 +1738,10 @@ fn err_text(e: SeatError) -> String {
 
 /// What stays the same for a device between runs: a keyboard's or mouse's id does, a controller's does not. None for
 /// a device that should not come back (a virtual pad).
-fn lasting_key(pad_keys: &HashMap<String, String>, device: &str) -> Option<String> {
+fn lasting_key(pad_keys: &HashMap<String, String>, virtual_pads: &HashSet<String>, device: &str) -> Option<String> {
+    if virtual_pads.contains(device) {
+        return None;
+    }
     // Another PC's controller keeps its id (that PC's id and its number there).
     if device.starts_with("pad:") && !crate::netinput::is_remote_pad(device) {
         pad_keys.get(device).cloned()

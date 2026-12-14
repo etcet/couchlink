@@ -29,6 +29,12 @@ pub mod key_flags {
     pub const E1: u16 = 4;
 }
 
+/// Extra flags in [`KbmEvent::c`] for mouse events.
+pub mod mouse_meta {
+    /// `x`/`y` are already in client pixels (e.g. host control following the real pointer); skip pointer scaling.
+    pub const PIXELS: u16 = 1;
+}
+
 /// `RI_MOUSE_*` button flags of a mouse event.
 pub mod mouse_flags {
     pub const LEFT_DOWN: u16 = 0x1;
@@ -242,6 +248,11 @@ mod imp {
             self.push(&KbmEvent { kind: KIND_MOUSE, dev, a: button_flags, b: wheel as u16, c: 0, x: dx, y: dy });
         }
 
+        /// Like [`push_mouse`], with `dx`/`dy` already in client pixels (no pointer speed/acceleration scaling).
+        pub fn push_mouse_pixels(&mut self, dev: u8, dx: i32, dy: i32, button_flags: u16, wheel: i16) {
+            self.push(&KbmEvent { kind: KIND_MOUSE, dev, a: button_flags, b: wheel as u16, c: mouse_meta::PIXELS, x: dx, y: dy });
+        }
+
         /// Events written so far.
         pub fn head(&self) -> u32 {
             self.head
@@ -304,6 +315,7 @@ mod stub {
         pub fn push(&mut self, _e: &KbmEvent) {}
         pub fn push_key(&mut self, _dev: u8, _vk: u16, _scan: u16, _flags: u16) {}
         pub fn push_mouse(&mut self, _dev: u8, _dx: i32, _dy: i32, _button_flags: u16, _wheel: i16) {}
+        pub fn push_mouse_pixels(&mut self, _dev: u8, _dx: i32, _dy: i32, _button_flags: u16, _wheel: i16) {}
         pub fn head(&self) -> u32 {
             0
         }
@@ -343,7 +355,9 @@ mod tests {
         assert_eq!(f.head(), 0);
         f.push_key(0, vk::A, scan::A, 0);
         f.push_mouse(1, 5, -3, mouse_flags::LEFT_DOWN, 0);
-        assert_eq!(f.head(), 2);
+        f.push_mouse_pixels(1, 12, -8, 0, 0);
+        assert_eq!(f.head(), 3);
         assert_eq!(f.cursor(), (0, 0, false));
+        assert_eq!(mouse_meta::PIXELS, 1);
     }
 }
