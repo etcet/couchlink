@@ -29,6 +29,9 @@ constexpr uint16_t kKbmKeyBreak = 1;  // key released (RI_KEY_BREAK)
 constexpr uint16_t kKbmKeyE0 = 2;     // extended key (RI_KEY_E0)
 constexpr uint16_t kKbmKeyE1 = 4;     // Pause (RI_KEY_E1)
 
+// KbmEvent::c for mouse
+constexpr uint16_t kKbmMousePixels = 1;  // x, y are already in client pixels (e.g. host control), do not apply pointer scaling
+
 struct KbmHeader {
     uint32_t magic;           //  0  kKbmMagic
     uint32_t version;         //  4  kKbmVersion

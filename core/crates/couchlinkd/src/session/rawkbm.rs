@@ -463,14 +463,14 @@ impl Registry {
                 }
             }
         }
-        let input = match (input, on_target) {
+        let (input, in_pixels) = match (input, on_target) {
             // The copy's cursor follows the real pointer, so it points where the player sees the pointer.
             (Input::Mouse { flags, wheel, .. }, Some(p)) => {
                 let (dx, dy) = (p.x - self.host.sent.0, p.y - self.host.sent.1);
                 self.host.sent = (p.x, p.y);
-                Input::Mouse { dx, dy, flags, wheel }
+                (Input::Mouse { dx, dy, flags, wheel }, true)
             }
-            (i, _) => i,
+            (i, _) => (i, false),
         };
         let seat = self.seats.iter_mut().find(|s| s.id == target).expect("target seat checked above");
         let idx = seat.devices.iter().position(|d| d == device).unwrap_or(0) as u8;
@@ -483,7 +483,11 @@ impl Registry {
             }
             Input::Mouse { dx, dy, flags, wheel } => {
                 if dx != 0 || dy != 0 || flags != 0 {
-                    seat.feed.push_mouse(idx, dx, dy, flags, wheel)
+                    if in_pixels {
+                        seat.feed.push_mouse_pixels(idx, dx, dy, flags, wheel);
+                    } else {
+                        seat.feed.push_mouse(idx, dx, dy, flags, wheel);
+                    }
                 }
             }
         }

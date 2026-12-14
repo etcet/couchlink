@@ -14,6 +14,7 @@
 // state and the cursor / key state hooks (MIT, see THIRD_PARTY.md), written fresh on MinHook with a shared-memory
 // ring instead of ProtoInput's pipe.
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cwchar>
 #include <deque>
@@ -75,6 +76,7 @@ struct State {
     uint32_t buttons = 0;  // bit 0 left, 1 right, 2 middle, 3 x1, 4 x2
     bool cursor_init = false;
     int cx = 0, cy = 0;  // client coordinates of `anchor`
+    double fx = 0.0, fy = 0.0;  // sub-pixel remainder for scaled 2D cursor movement
     HWND anchor = nullptr;
     int show_count = 0;
     bool cursor_set = false;
@@ -162,8 +164,12 @@ void ClampCursor(HWND anchor) {
         else r = c;
     }
     if (r.right > r.left && r.bottom > r.top) {
-        g_s.cx = std::min<int>(std::max<int>(g_s.cx, r.left), r.right - 1);
-        g_s.cy = std::min<int>(std::max<int>(g_s.cy, r.top), r.bottom - 1);
+        int nx = std::min<int>(std::max<int>(g_s.cx, r.left), r.right - 1);
+        int ny = std::min<int>(std::max<int>(g_s.cy, r.top), r.bottom - 1);
+        if (nx != g_s.cx) g_s.fx = 0.0;
+        if (ny != g_s.cy) g_s.fy = 0.0;
+        g_s.cx = nx;
+        g_s.cy = ny;
     }
 }
 
@@ -174,7 +180,73 @@ void EnsureCursor(HWND anchor) {
     if (anchor && r.right <= r.left) return;  // window not laid out yet
     g_s.cx = (r.left + r.right) / 2;
     g_s.cy = (r.top + r.bottom) / 2;
+    g_s.fx = 0.0;
+    g_s.fy = 0.0;
     g_s.cursor_init = true;
+}
+
+double MouseSpeedScale(int speed) {
+    speed = std::clamp(speed, 1, 20);
+    if (speed == 1) return 1.0 / 32.0;
+    if (speed == 2) return 1.0 / 16.0;
+    if (speed <= 10) return static_cast<double>(speed - 2) / 8.0;
+    return 1.0 + static_cast<double>(speed - 10) * 0.25;
+}
+
+// Matches Windows' 2D pointer ballistics (pointer speed + Enhance Pointer Precision curve when enabled) so menus and
+// cursor-driven games feel like the desktop pointer; raw WM_INPUT / DirectInput deltas remain unscaled.
+void ApplyPointerScale(int dx, int dy, HWND anchor, double& out_x, double& out_y) {
+    static ULONGLONG last_query = 0;
+    static int speed = 10;
+    static bool epp = false;
+    ULONGLONG now = GetTickCount64();
+    if (last_query == 0 || now - last_query >= 2000) {
+        last_query = now;
+        int s = 10;
+        if (SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &s, 0)) speed = std::clamp(s, 1, 20);
+        int params[3] = {0, 0, 0};
+        if (SystemParametersInfoW(SPI_GETMOUSE, 0, params, 0)) epp = params[2] != 0;
+    }
+    if (!epp) {
+        double scale = MouseSpeedScale(speed);
+        out_x = static_cast<double>(dx) * scale;
+        out_y = static_cast<double>(dy) * scale;
+        return;
+    }
+    UINT dpi = 96;
+    if (anchor) {
+        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+        static auto fn = reinterpret_cast<GetDpiForWindowFn>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+        if (fn) {
+            UINT d = fn(anchor);
+            if (d > 0) dpi = d;
+        }
+    }
+    double ax = std::abs(static_cast<double>(dx));
+    double ay = std::abs(static_cast<double>(dy));
+    double mag = std::max(ax, ay) + 0.5 * std::min(ax, ay);
+    if (mag <= 0.0) {
+        out_x = 0.0;
+        out_y = 0.0;
+        return;
+    }
+    // Standard Windows SmoothMouseXCurve / SmoothMouseYCurve knots (inches/sec at 400 CPI).
+    static constexpr double kX[5] = {0.0, 0.43, 1.25, 3.86, 40.0};
+    static constexpr double kY[5] = {0.0, 1.37, 5.30, 24.30, 568.0};
+    double x = mag / 3.5;
+    int seg = 3;
+    for (int i = 0; i < 4; ++i) {
+        if (x <= kX[i + 1]) {
+            seg = i;
+            break;
+        }
+    }
+    double slope = (kY[seg + 1] - kY[seg]) / (kX[seg + 1] - kX[seg]);
+    double y = kY[seg] + (x - kX[seg]) * slope;
+    double gain = (y / x) * (static_cast<double>(dpi) / 400.0) * (static_cast<double>(speed) / 20.0);
+    out_x = static_cast<double>(dx) * gain;
+    out_y = static_cast<double>(dy) * gain;
 }
 
 POINT ScreenPos(HWND anchor) {
@@ -200,6 +272,7 @@ void PublishCursor(HWND anchor) {
              ", SetCursor " + (!g_s.cursor_set ? "never called" : (g_s.hcursor ? "with a cursor" : "with none")) + ")");
     }
     g_kbm->hook_pid = GetCurrentProcessId();
+    WakeFakeCursor();
     (void)anchor;
 }
 
@@ -497,8 +570,23 @@ void OnMouse(const KbmEvent& e, Batch& b, HWND anchor) {
     bool moved = false;
     if (dx || dy) {
         int ox = g_s.cx, oy = g_s.cy;
-        g_s.cx += dx;
-        g_s.cy += dy;
+        if (e.c & kKbmMousePixels) {
+            g_s.cx += dx;
+            g_s.cy += dy;
+            g_s.fx = 0.0;
+            g_s.fy = 0.0;
+        } else {
+            double sx = 0.0, sy = 0.0;
+            ApplyPointerScale(dx, dy, anchor, sx, sy);
+            g_s.fx += sx;
+            g_s.fy += sy;
+            int step_x = static_cast<int>(std::trunc(g_s.fx));
+            int step_y = static_cast<int>(std::trunc(g_s.fy));
+            g_s.fx -= step_x;
+            g_s.fy -= step_y;
+            g_s.cx += step_x;
+            g_s.cy += step_y;
+        }
         ClampCursor(anchor);
         moved = g_s.cx != ox || g_s.cy != oy;
         g_s.di_dx += dx;
@@ -770,6 +858,8 @@ BOOL WINAPI d_SetCursorPos(int x, int y) {
     if (anchor) ScreenToClient(anchor, &p);
     g_s.cx = p.x;
     g_s.cy = p.y;
+    g_s.fx = 0.0;
+    g_s.fy = 0.0;
     g_s.cursor_init = true;
     ClampCursor(anchor);
     PublishCursor(anchor);
@@ -806,13 +896,13 @@ int WINAPI d_ShowCursor(BOOL show) {
     return g_s.show_count;  // the real counter would hide the desktop's cursor over this window
 }
 HCURSOR WINAPI d_SetCursor(HCURSOR h) {
-    {
-        Guard g;
-        g_s.cursor_set = true;
-        g_s.hcursor = h;
-        PublishCursor(g_s.anchor);
-    }
-    return o_SetCursor(h);
+    if (SteamOverlayTakesRealInput()) return o_SetCursor(h);
+    Guard g;
+    HCURSOR prev = g_s.hcursor;
+    g_s.cursor_set = true;
+    g_s.hcursor = h;
+    PublishCursor(g_s.anchor);
+    return prev;
 }
 BOOL WINAPI d_GetCursorInfo(PCURSORINFO ci) {
     Bump(C_KBM_CURSOR_QUERIES);
@@ -990,8 +1080,8 @@ DWORD WINAPI PumpThread(LPVOID) {
     if (!timer) timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
     if (timer) {
         LARGE_INTEGER due;
-        due.QuadPart = -20000;  // 2 ms
-        SetWaitableTimer(timer, &due, 2, nullptr, nullptr, FALSE);
+        due.QuadPart = -10000;  // 1 ms
+        SetWaitableTimer(timer, &due, 1, nullptr, nullptr, FALSE);
     }
     for (;;) {
         if (timer) WaitForSingleObject(timer, 50);
