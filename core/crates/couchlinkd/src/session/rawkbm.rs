@@ -239,6 +239,20 @@ pub fn front_allows(only_front: bool, front: Foreground, is_copy: impl Fn(u32) -
         }
 }
 
+/// Whether the real desktop cursor should be parked and suppressed while a seat owns a local Raw Input mouse.
+/// Always releases when Host Control takeover, a spare host mouse, Steam's overlay, session hide (`Win+D`), or
+/// another foreground application (Alt-Tab, Start menu) needs the real desktop pointer.
+pub fn should_suppress_real_cursor(
+    has_owned_mouse: bool,
+    host_takeover: bool,
+    spare_mouse_active: bool,
+    overlay_open: bool,
+    hidden: bool,
+    front_allows_games: bool,
+) -> bool {
+    has_owned_mouse && !host_takeover && !spare_mouse_active && !overlay_open && !hidden && front_allows_games
+}
+
 /// One input as Raw Input reports it, before it is routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -256,6 +270,8 @@ struct Seat {
     devices: Vec<String>,
     /// Processes of the copy this feed belongs to (host control finds the copy under the pointer by them).
     pids: Vec<u32>,
+    /// True once a local device owned by this seat (including combo kbd+mouse devices) has sent mouse input.
+    mouse_seen: bool,
 }
 
 impl Seat {
@@ -290,6 +306,10 @@ const HOST_BUTTON: u16 = 0x8000;
 /// RI_MOUSE_*_DOWN flags; each button's UP flag is its DOWN flag shifted left once.
 const BUTTON_DOWNS: [u16; 5] = [0x1, 0x4, 0x10, 0x40, 0x100];
 
+/// How long an unassigned spare mouse keeps the real desktop cursor free so another player's seated mouse does not
+/// battle with it while the host is clicking (e.g. clicking End after one player quits).
+const SPARE_MOUSE_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
 #[derive(Default)]
 struct Registry {
     devices: Vec<RawDevice>,
@@ -314,6 +334,8 @@ struct Registry {
     foreground: Option<fn() -> Foreground>,
     /// Seats holding a Shift key, for Shift+Tab (Steam's overlay, see [`overlay_key`]).
     overlay_shift: HashSet<u64>,
+    /// Deadline until which an unassigned spare mouse keeps the real desktop cursor free.
+    spare_mouse_until: Option<std::time::Instant>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
@@ -334,12 +356,49 @@ impl Registry {
         self.devices.iter().find(|d| d.handle == handle).map(|d| d.id.clone())
     }
 
+    /// True when the foreground window is a game copy, the desktop, or nothing (i.e. not another app like Discord).
+    fn front_allows_games(&self) -> bool {
+        let front = self.foreground.unwrap_or(platform_foreground)();
+        if let Foreground::Window(pid) = front {
+            if self.seats.iter().any(|s| s.runs(pid)) || copy_pids().contains(&pid) {
+                // Restoring a game window via Alt-Tab or the taskbar after Win+D clears the hidden state.
+                SESSION_HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
+                return true;
+            }
+            return false;
+        }
+        front_allows(true, front, |_| false)
+    }
+
     /// True while another application is in front and the feeds are held back.
     fn blocked(&self) -> bool {
-        self.only_front && {
-            let front = self.foreground.unwrap_or(platform_foreground)();
-            !front_allows(true, front, |pid| self.seats.iter().any(|s| s.runs(pid)) || copy_pids().contains(&pid))
-        }
+        self.only_front && !self.front_allows_games()
+    }
+
+    /// True when at least one running seat owns a local mouse (or a combo device that has sent mouse input).
+    fn has_owned_local_mouse(&self) -> bool {
+        self.seats.iter().any(|s| {
+            let has_local = s.devices.iter().any(|d| !is_remote(d) && d != PAD_KBM_DEVICE);
+            has_local && (s.mouse_seen || s.devices.iter().any(|d| d.starts_with(MOUSE_PREFIX)))
+        })
+    }
+
+    /// True while an unassigned spare mouse recently moved (within [`SPARE_MOUSE_GRACE`]).
+    fn spare_mouse_active(&self) -> bool {
+        self.spare_mouse_until.is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    /// Whether the real OS cursor should currently be suppressed.
+    fn want_suppress_real_cursor(&self) -> bool {
+        let front_ok = self.front_allows_games();
+        should_suppress_real_cursor(
+            self.has_owned_local_mouse(),
+            self.host_takeover,
+            self.spare_mouse_active(),
+            overlay_copy().is_some(),
+            session_hidden(),
+            front_ok,
+        )
     }
 
     /// With another application in front: nothing reaches a copy, except that keys and buttons it already holds are
@@ -367,6 +426,16 @@ impl Registry {
     fn route(&mut self, device: &str, input: Input) -> Option<RawKbmEvent> {
         if self.blocked() {
             return self.route_blocked(device, input);
+        }
+        if matches!(input, Input::Mouse { .. }) && !is_remote(device) && device != PAD_KBM_DEVICE {
+            if let Some(seat) = self.seats.iter_mut().find(|s| s.devices.iter().any(|d| d == device)) {
+                seat.mouse_seen = true;
+                if !self.spare_mouse_active() {
+                    self.spare_mouse_until = None;
+                }
+            } else if self.host_spare && !self.host_takeover {
+                self.spare_mouse_until = Some(std::time::Instant::now() + SPARE_MOUSE_GRACE);
+            }
         }
         if self.route_host(device, input) {
             return None;
@@ -701,13 +770,34 @@ impl KbmGuard {
 
 impl Drop for KbmGuard {
     fn drop(&mut self) {
-        let mut reg = registry();
-        reg.seats.retain(|s| s.id != self.id);
-        if reg.seats.is_empty() {
-            reg.host_takeover = false;
-            reg.host = HostRoute::default();
+        {
+            let mut reg = registry();
+            reg.seats.retain(|s| s.id != self.id);
+            if reg.seats.is_empty() {
+                reg.host_takeover = false;
+                reg.host = HostRoute::default();
+                reg.spare_mouse_until = None;
+            }
         }
+        notify_cursor_sync();
     }
+}
+
+static SESSION_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the session's game windows are currently hidden (`Win+D` / hide shortcut).
+pub fn set_session_hidden(hidden: bool) {
+    SESSION_HIDDEN.store(hidden, std::sync::atomic::Ordering::Relaxed);
+    notify_cursor_sync();
+}
+
+fn session_hidden() -> bool {
+    SESSION_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn notify_cursor_sync() {
+    #[cfg(windows)]
+    win::notify_cursor_sync();
 }
 
 /// Host control on or off (Settings): keyboards and mice no seat owns control the copy under the pointer.
@@ -753,6 +843,7 @@ fn copy_pids() -> Vec<u32> {
 /// Sets the processes of the session's copies (empty: none).
 pub fn set_copy_pids(pids: Vec<u32>) {
     *COPY_PIDS.lock().unwrap_or_else(|e| e.into_inner()) = pids;
+    notify_cursor_sync();
 }
 
 /// The control keys: every keyboard and mouse controls the copy under the pointer, or goes back to its player.
@@ -769,6 +860,7 @@ pub fn toggle_takeover() -> Option<bool> {
     if on {
         let _ = start();
     }
+    notify_cursor_sync();
     Some(on)
 }
 
@@ -793,6 +885,7 @@ pub fn set_steam_overlay(on: bool, front: fn(u32), back: fn()) {
     if !on {
         OVERLAY_COPY.store(0, std::sync::atomic::Ordering::Relaxed);
     }
+    notify_cursor_sync();
 }
 
 /// The copy whose Steam overlay a player opened, kept in front so they can use it.
@@ -824,8 +917,12 @@ fn overlay_key(shift: &mut HashSet<u64>, seat: u64, copy: u32, vk: u16, flags: u
             } else if let Some((front, _)) = focus() {
                 std::thread::spawn(move || front(copy));
             }
+            notify_cursor_sync();
         }
-        0x1B if !up && OVERLAY_COPY.compare_exchange(copy, 0, Relaxed, Relaxed).is_ok() => give_back_focus(),
+        0x1B if !up && OVERLAY_COPY.compare_exchange(copy, 0, Relaxed, Relaxed).is_ok() => {
+            give_back_focus();
+            notify_cursor_sync();
+        }
         _ => {}
     }
 }
@@ -944,11 +1041,15 @@ pub fn attach_shared(name: &str, devices: &[String], share_with: Option<&str>) -
     }
     start()?;
     let feed = KbmFeed::create_shared(name, share_with).map_err(|e| format!("cannot create the keyboard and mouse feed: {e}"))?;
-    let mut reg = registry();
-    reg.next_seat_id += 1;
-    let id = reg.next_seat_id;
-    reg.seats.push(Seat { id, name: name.to_string(), feed, devices: ids, pids: Vec::new() });
-    reg.update_handles();
+    let id = {
+        let mut reg = registry();
+        reg.next_seat_id += 1;
+        let id = reg.next_seat_id;
+        reg.seats.push(Seat { id, name: name.to_string(), feed, devices: ids, pids: Vec::new(), mouse_seen: false });
+        reg.update_handles();
+        id
+    };
+    notify_cursor_sync();
     Ok(KbmGuard { id, name: name.to_string() })
 }
 
@@ -961,20 +1062,25 @@ fn feed_seat(name: &str) -> Option<usize> {
 /// `seats` now gives it (index = seat). A seat whose copy started without a feed of its own cannot get one now; the
 /// names of those seats come back, for the log.
 pub fn reassign(seats: &[Vec<String>]) -> Vec<usize> {
-    let mut reg = registry();
-    let mut fed = HashSet::new();
-    for s in reg.seats.iter_mut() {
-        // A pad's own feed carries only what its profile makes.
-        if s.devices.iter().any(|d| d == PAD_KBM_DEVICE) {
-            continue;
+    let unfed = {
+        let mut reg = registry();
+        let mut fed = HashSet::new();
+        for s in reg.seats.iter_mut() {
+            // A pad's own feed carries only what its profile makes.
+            if s.devices.iter().any(|d| d == PAD_KBM_DEVICE) {
+                continue;
+            }
+            let Some(seat) = feed_seat(&s.name) else { continue };
+            fed.insert(seat);
+            s.devices = seats.get(seat).map(|d| feed_devices(d).into_iter().map(str::to_string).collect()).unwrap_or_default();
+        s.mouse_seen = false;
         }
-        let Some(seat) = feed_seat(&s.name) else { continue };
-        fed.insert(seat);
-        s.devices = seats.get(seat).map(|d| feed_devices(d).into_iter().map(str::to_string).collect()).unwrap_or_default();
-    }
-    reg.update_handles();
-    let fed_any = !fed.is_empty();
-    (0..seats.len()).filter(|i| fed_any && !fed.contains(i) && !feed_devices(&seats[*i]).is_empty()).collect()
+        reg.update_handles();
+        let fed_any = !fed.is_empty();
+        (0..seats.len()).filter(|i| fed_any && !fed.contains(i) && !feed_devices(&seats[*i]).is_empty()).collect()
+    };
+    notify_cursor_sync();
+    unfed
 }
 
 /// The device id a seat's pad-made keys and mouse input carry in its feed.
@@ -991,7 +1097,7 @@ pub fn attach_pad(name: &str, share_with: Option<&str>) -> Result<KbmGuard, Stri
     let mut reg = registry();
     reg.next_seat_id += 1;
     let id = reg.next_seat_id;
-    reg.seats.push(Seat { id, name: name.to_string(), feed, devices: vec![PAD_KBM_DEVICE.to_string()], pids: Vec::new() });
+    reg.seats.push(Seat { id, name: name.to_string(), feed, devices: vec![PAD_KBM_DEVICE.to_string()], pids: Vec::new(), mouse_seen: false });
     reg.update_handles();
     Ok(KbmGuard { id, name: name.to_string() })
 }
@@ -1045,9 +1151,11 @@ pub mod linux;
 #[cfg(windows)]
 mod win {
     use super::*;
+    use std::cell::Cell;
     use std::ffi::OsStr;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -1056,18 +1164,154 @@ mod win {
     };
     use windows_sys::Win32::Devices::HumanInterfaceDevice::{HidD_GetManufacturerString, HidD_GetProductString};
     use windows_sys::Win32::Devices::Properties::DEVPKEY_Device_ContainerId;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
         RAWINPUTDEVICELIST, RAWINPUTHEADER, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDI_DEVICENAME, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
         MOUSE_MOVE_ABSOLUTE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, GIDC_ARRIVAL, GIDC_REMOVAL, HWND_MESSAGE, MSG,
-        WM_INPUT, WM_INPUT_DEVICE_CHANGE, WNDCLASSW,
+        CallNextHookEx, ClipCursor, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+        PostMessageW, RegisterClassW, SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, GIDC_ARRIVAL, GIDC_REMOVAL, HHOOK,
+        HWND_MESSAGE, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, WH_MOUSE_LL, WM_APP, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_TIMER,
+        WNDCLASSW,
     };
+
+    const WM_SYNC_CURSOR: u32 = WM_APP + 1;
+    const TIMER_CURSOR: usize = 1;
+    const LLMHF_INJECTED: u32 = 0x01;
+
+    static LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
+    static SUPPRESSING: AtomicBool = AtomicBool::new(false);
+    static SWALLOWED_BUTTONS: AtomicU8 = AtomicU8::new(0);
+
+    thread_local! {
+        static MOUSE_HOOK: Cell<HHOOK> = const { Cell::new(null_mut()) };
+        static SAVED_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    }
+
+    /// Asks the listener thread to re-check whether the real desktop cursor should be suppressed.
+    pub fn notify_cursor_sync() {
+        let h = LISTENER_HWND.load(Ordering::Acquire);
+        if h != 0 {
+            // SAFETY: posting a private WM_APP message to our own message-only window never blocks.
+            unsafe { PostMessageW(h as HWND, WM_SYNC_CURSOR, 0, 0) };
+        }
+    }
+
+    /// Bottom-right pixel of the rightmost-bottommost monitor: the arrow cursor's hotspot sits on that corner pixel
+    /// so its body extends off-screen, hiding it without mutating global system cursors (100% crash-safe).
+    fn park_point() -> (i32, i32) {
+        unsafe extern "system" fn collect(_hmon: HMONITOR, _hdc: HDC, _rc: *mut RECT, data: LPARAM) -> i32 {
+            // SAFETY: `data` points to `best: Option<(i32, i32)>` on the stack of `park_point`.
+            unsafe {
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(_hmon, &mut mi) != 0 {
+                    let candidate = (mi.rcMonitor.right - 1, mi.rcMonitor.bottom - 1);
+                    let best = &mut *(data as *mut Option<(i32, i32)>);
+                    if best.is_none_or(|b| candidate > b) {
+                        *best = Some(candidate);
+                    }
+                }
+            }
+            1
+        }
+        let mut best: Option<(i32, i32)> = None;
+        // SAFETY: `best` outlives the synchronous `EnumDisplayMonitors` call.
+        unsafe { EnumDisplayMonitors(null_mut(), null(), Some(collect), &mut best as *mut _ as LPARAM) };
+        best.unwrap_or_else(|| {
+            // SAFETY: plain metric queries.
+            unsafe { (GetSystemMetrics(SM_CXSCREEN).saturating_sub(1), GetSystemMetrics(SM_CYSCREEN).saturating_sub(1)) }
+        })
+    }
+
+    /// Swallows real desktop clicks and wheel while a seat owns a Raw Input mouse so clicks never hit the taskbar,
+    /// desktop, or another window. Movement passes through so Raw Input still receives raw deltas while `ClipCursor`
+    /// pins the real pointer at the park pixel.
+    unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && SUPPRESSING.load(Ordering::Relaxed) {
+            // SAFETY: Windows passes a valid MSLLHOOKSTRUCT pointer when `code >= 0`.
+            let ms = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+            if ms.flags & LLMHF_INJECTED == 0 {
+                let msg = wparam as u32;
+                let down_bit: u8 = match msg {
+                    0x0201 => 1,  // WM_LBUTTONDOWN
+                    0x0204 => 2,  // WM_RBUTTONDOWN
+                    0x0207 => 4,  // WM_MBUTTONDOWN
+                    0x020B => if (ms.mouseData >> 16) == 2 { 16 } else { 8 }, // WM_XBUTTONDOWN
+                    _ => 0,
+                };
+                if down_bit != 0 {
+                    SWALLOWED_BUTTONS.fetch_or(down_bit, Ordering::Relaxed);
+                    return 1;
+                }
+                let up_bit: u8 = match msg {
+                    0x0202 => 1,  // WM_LBUTTONUP
+                    0x0205 => 2,  // WM_RBUTTONUP
+                    0x0208 => 4,  // WM_MBUTTONUP
+                    0x020C => if (ms.mouseData >> 16) == 2 { 16 } else { 8 }, // WM_XBUTTONUP
+                    _ => 0,
+                };
+                if up_bit != 0 {
+                    if SWALLOWED_BUTTONS.fetch_and(!up_bit, Ordering::Relaxed) & up_bit != 0 {
+                        return 1;
+                    }
+                }
+                if msg == 0x020A || msg == 0x020E {
+                    // WM_MOUSEWHEEL / WM_MOUSEHWHEEL
+                    return 1;
+                }
+            }
+        }
+        // SAFETY: standard hook chain forwarding.
+        unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+    }
+
+    /// Applies or releases real OS cursor suppression on the listener thread.
+    fn sync_cursor() {
+        if cfg!(test) || std::env::var_os("COUCHLINK_NO_CURSOR_CAPTURE").is_some() {
+            return;
+        }
+        let want = registry().want_suppress_real_cursor();
+        // SAFETY: runs exclusively on the rawkbm listener thread which pumps GetMessageW.
+        unsafe {
+            if want {
+                if !SUPPRESSING.load(Ordering::Relaxed) {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    if GetCursorPos(&mut pt) != 0 {
+                        SAVED_POS.with(|s| s.set(Some((pt.x, pt.y))));
+                    }
+                    let h = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), GetModuleHandleW(null()), 0);
+                    MOUSE_HOOK.with(|m| m.set(h));
+                    SUPPRESSING.store(true, Ordering::SeqCst);
+                }
+                let (px, py) = park_point();
+                let mut cur = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut cur) == 0 || cur.x != px || cur.y != py {
+                    SetCursorPos(px, py);
+                }
+                let r = RECT { left: px, top: py, right: px + 1, bottom: py + 1 };
+                ClipCursor(&r);
+            } else if SUPPRESSING.swap(false, Ordering::SeqCst) {
+                SWALLOWED_BUTTONS.store(0, Ordering::SeqCst);
+                MOUSE_HOOK.with(|m| {
+                    let h = m.replace(null_mut());
+                    if !h.is_null() {
+                        UnhookWindowsHookEx(h);
+                    }
+                });
+                ClipCursor(null());
+                if let Some((sx, sy)) = SAVED_POS.with(|s| s.take()) {
+                    SetCursorPos(sx, sy);
+                }
+            }
+        }
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -1169,6 +1413,7 @@ mod win {
     fn listener(ready: mpsc::Sender<Result<(), String>>) {
         // SAFETY: plain Win32 calls on this thread; the window and its class live as long as the thread.
         unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let class = wide("CouchlinkRawKbm");
             let hinst = GetModuleHandleW(null());
             let wc = WNDCLASSW {
@@ -1197,12 +1442,15 @@ mod win {
                 let _ = ready.send(Err("cannot register for Raw Input".to_string()));
                 return;
             }
+            LISTENER_HWND.store(hwnd as isize, Ordering::Release);
+            SetTimer(hwnd, TIMER_CURSOR, 50, None);
             let found = enumerate();
             let events: Vec<RawKbmEvent> = {
                 let mut reg = registry();
                 found.into_iter().flat_map(|d| reg.add_device(d)).collect()
             };
             deliver(events);
+            sync_cursor();
             let _ = ready.send(Ok(()));
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -1215,6 +1463,14 @@ mod win {
         match msg {
             WM_INPUT => on_input(lparam as HRAWINPUT),
             WM_INPUT_DEVICE_CHANGE => on_change(wparam as u32, lparam as HANDLE),
+            WM_SYNC_CURSOR => {
+                sync_cursor();
+                return 0;
+            }
+            WM_TIMER if wparam == TIMER_CURSOR => {
+                sync_cursor();
+                return 0;
+            }
             _ => {}
         }
         // SAFETY: forwards the message unchanged (WM_INPUT must reach DefWindowProc for cleanup).
@@ -1308,7 +1564,11 @@ mod win {
             }
         };
         let ev = reg.route(&id, input);
+        let want_suppress = reg.want_suppress_real_cursor();
         drop(reg);
+        if want_suppress != SUPPRESSING.load(Ordering::Relaxed) {
+            sync_cursor();
+        }
         if let Some(e) = ev {
             deliver(vec![e]);
         }
@@ -1479,6 +1739,8 @@ pub fn test_reset() {
     reg.pointer = None;
     reg.only_front = false;
     reg.foreground = None;
+    reg.spare_mouse_until = None;
+    SESSION_HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
     set_copy_pids(Vec::new());
 }
 
@@ -1507,11 +1769,15 @@ pub fn test_attach(name: &str, devices: &[String]) -> Result<KbmGuard, String> {
         return Err("the seat has no keyboard or mouse of its own".to_string());
     }
     let feed = KbmFeed::create(name).map_err(|e| format!("cannot create the keyboard and mouse feed: {e}"))?;
-    let mut reg = registry();
-    reg.next_seat_id += 1;
-    let id = reg.next_seat_id;
-    reg.seats.push(Seat { id, name: name.to_string(), feed, devices: ids, pids: Vec::new() });
-    reg.update_handles();
+    let id = {
+        let mut reg = registry();
+        reg.next_seat_id += 1;
+        let id = reg.next_seat_id;
+        reg.seats.push(Seat { id, name: name.to_string(), feed, devices: ids, pids: Vec::new(), mouse_seen: false });
+        reg.update_handles();
+        id
+    };
+    notify_cursor_sync();
     Ok(KbmGuard { id, name: name.to_string() })
 }
 
@@ -1946,6 +2212,92 @@ mod remote_tests {
         remove_remote(&id);
         assert!(device(&id).is_none());
         assert!(route_remote(&id, &[enter]).is_empty(), "gone devices are ignored");
+        test_reset();
+    }
+
+    #[test]
+    fn real_cursor_suppression_releases_on_every_escape_hatch() {
+        assert!(should_suppress_real_cursor(true, false, false, false, false, true));
+        assert!(!should_suppress_real_cursor(false, false, false, false, false, true), "no owned mouse");
+        assert!(!should_suppress_real_cursor(true, true, false, false, false, true), "host takeover");
+        assert!(!should_suppress_real_cursor(true, false, true, false, false, true), "spare host mouse active");
+        assert!(!should_suppress_real_cursor(true, false, false, true, false, true), "steam overlay open");
+        assert!(!should_suppress_real_cursor(true, false, false, false, true, true), "session hidden (Win+D)");
+        assert!(!should_suppress_real_cursor(true, false, false, false, false, false), "other app in front (Alt-Tab)");
+    }
+
+    #[test]
+    fn spare_mouse_yields_suppression_and_owned_mouse_reclaims_it() {
+        let _l = test_lock();
+        test_reset();
+        set_host_control(true);
+        let owned = test_add_device(Kind::Mouse, r"\\?\HID#VID_1532&PID_0043#owned", 71);
+        let spare = test_add_device(Kind::Mouse, r"\\?\HID#VID_046D&PID_C077#spare", 72);
+        registry().foreground = Some(|| Foreground::Desktop);
+        let _g = test_attach("Local\\couchlink-kbm-unit-suppress", &[owned.id.clone()]).expect("attach");
+        assert!(registry().want_suppress_real_cursor(), "owned mouse suppresses real cursor");
+        // Moving the unassigned spare mouse yields suppression so Host Control has a visible real pointer,
+        // and another player's seated mouse does not immediately yank it back during the grace window.
+        test_input(&spare.id, Input::Mouse { dx: 5, dy: 0, flags: 0, wheel: 0 });
+        assert!(!registry().want_suppress_real_cursor(), "spare mouse yields suppression");
+        test_input(&owned.id, Input::Mouse { dx: 3, dy: 0, flags: 0, wheel: 0 });
+        assert!(!registry().want_suppress_real_cursor(), "owned mouse does not battle spare mouse during grace window");
+        // Once the spare mouse grace window elapses, the owned mouse reclaims suppression cleanly.
+        registry().spare_mouse_until = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        test_input(&owned.id, Input::Mouse { dx: 3, dy: 0, flags: 0, wheel: 0 });
+        assert!(registry().want_suppress_real_cursor(), "owned mouse reclaims suppression after grace window");
+        // Win+D / session hide releases suppression, and bringing a game window back to the front clears it.
+        set_session_hidden(true);
+        assert!(!registry().want_suppress_real_cursor(), "hidden session releases suppression");
+        set_copy_pids(vec![4242]);
+        registry().foreground = Some(|| Foreground::Window(4242));
+        assert!(registry().want_suppress_real_cursor(), "bringing a copy to front clears hidden state");
+        set_copy_pids(Vec::new());
+        registry().foreground = Some(|| Foreground::Desktop);
+        // Host Control takeover releases suppression.
+        assert_eq!(toggle_takeover(), Some(true));
+        assert!(!registry().want_suppress_real_cursor());
+        assert_eq!(toggle_takeover(), Some(false));
+        assert!(registry().want_suppress_real_cursor());
+        drop(_g);
+        assert!(!registry().want_suppress_real_cursor(), "dropping last seat releases suppression");
+        test_reset();
+    }
+
+    #[test]
+    fn combo_mouse_exit_releases_suppression_while_keyboard_only_seat_stays_open() {
+        let _l = test_lock();
+        test_reset();
+        let combo = test_add_device(Kind::Keyboard, r"\\?\HID#VID_1532&PID_0099#combo", 81);
+        let kb_only = test_add_device(Kind::Keyboard, r"\\?\HID#VID_046D&PID_C31C#kbonly", 82);
+        registry().foreground = Some(|| Foreground::Desktop);
+        let g_combo = test_attach("Local\\couchlink-kbm-unit-combo-0", &[combo.id.clone()]).expect("attach combo");
+        let _g_kb = test_attach("Local\\couchlink-kbm-unit-combo-1", &[kb_only.id.clone()]).expect("attach kb");
+        assert!(!registry().want_suppress_real_cursor(), "keyboards alone do not suppress real cursor");
+        // Once the combo device sends mouse movement, its seat suppresses the real cursor.
+        test_input(&combo.id, Input::Mouse { dx: 4, dy: 2, flags: 0, wheel: 0 });
+        assert!(registry().want_suppress_real_cursor(), "combo device mouse activity enables suppression");
+        // When the combo seat exits, the surviving keyboard-only seat must not keep the real cursor hidden.
+        drop(g_combo);
+        assert!(!registry().want_suppress_real_cursor(), "combo seat exit releases suppression");
+        test_reset();
+    }
+
+    #[test]
+    fn blocked_desktop_mouse_movement_does_not_mutate_spare_mouse_state() {
+        let _l = test_lock();
+        test_reset();
+        set_host_control(true);
+        set_only_in_front(true);
+        let owned = test_add_device(Kind::Mouse, r"\\?\HID#VID_1532&PID_0043#owned-blk", 83);
+        let spare = test_add_device(Kind::Mouse, r"\\?\HID#VID_046D&PID_C077#spare-blk", 84);
+        registry().foreground = Some(|| Foreground::Window(9999)); // another app (e.g. Discord)
+        let _g = test_attach("Local\\couchlink-kbm-unit-blocked", &[owned.id.clone()]).expect("attach");
+        assert!(!registry().want_suppress_real_cursor(), "other app in front releases cursor");
+        // Moving the spare mouse while Alt-Tabbed to another app must not latch spare_mouse_active.
+        test_input(&spare.id, Input::Mouse { dx: 10, dy: 0, flags: 0, wheel: 0 });
+        registry().foreground = Some(|| Foreground::Desktop);
+        assert!(registry().want_suppress_real_cursor(), "returning to games resumes suppression");
         test_reset();
     }
 }
