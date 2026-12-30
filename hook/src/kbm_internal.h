@@ -26,9 +26,11 @@ struct KbmCursorView {
     bool visible = false;  // the game wants a cursor and the feed is attached
     POINT screen = {0, 0};
     HCURSOR shape = nullptr;
+    uint64_t shape_gen = 0;
     HWND window = nullptr;  // main window the cursor lives in
 };
 KbmCursorView KbmCursor();
 void StartFakeCursor();
+void WakeFakeCursor();
 
 }  // namespace cl

@@ -43,14 +43,25 @@ impl Placer {
     }
 
     /// Put the seat's window back on `rect` if the game moved it, resized it or gave itself borders again.
-    /// Also picks up a new main window if the game replaced the one it had.
-    pub fn maintain(&mut self, seat: usize, root_pid: u32, rect: Rect, borderless: bool) {
+    /// Also picks up a new main window if the game replaced the one it had, and restores topmost Z-order when `on_top`
+    /// is active.
+    pub fn maintain(&mut self, seat: usize, root_pid: u32, rect: Rect, borderless: bool, on_top: bool) {
         #[cfg(windows)]
-        win::maintain(&mut self.seats, seat, root_pid, rect, borderless);
+        win::maintain(&mut self.seats, seat, root_pid, rect, borderless, on_top);
         #[cfg(target_os = "linux")]
-        linux::maintain(&mut self.linux, seat, root_pid, rect, borderless);
+        {
+            let _ = on_top;
+            linux::maintain(&mut self.linux, seat, root_pid, rect, borderless);
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
-        let _ = (seat, root_pid, rect, borderless);
+        let _ = (seat, root_pid, rect, borderless, on_top);
+    }
+
+    /// Re-assert topmost Z-order on every placed game window (e.g. after `release_focus` activates the shell window
+    /// and raises the Windows taskbar above topmost game windows).
+    pub fn raise_topmost(&mut self) {
+        #[cfg(windows)]
+        win::raise_topmost(&self.seats);
     }
 
     /// Bring every game window to the front (`front`), or minimise them all so the desktop shows.
@@ -259,6 +270,7 @@ mod win {
     use super::Rect;
     use std::collections::{HashMap, HashSet};
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     use windows_sys::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -588,12 +600,18 @@ mod win {
         true
     }
 
-    pub fn maintain(seats: &mut HashMap<usize, Placed>, seat: usize, root: u32, rect: Rect, borderless: bool) {
+    pub fn maintain(seats: &mut HashMap<usize, Placed>, seat: usize, root: u32, rect: Rect, borderless: bool, on_top: bool) {
         // Follow the game if it replaced its main window (splash screen to game window).
         let best = search(root).best.map(|(_, h)| h);
         if let Some(h) = best {
             if seats.get(&seat).is_none_or(|p| p.hwnd != h) {
                 place(seats, seat, root, rect, borderless);
+                if on_top && let Some(p) = seats.get(&seat) && !hung(p.hwnd) {
+                    // SAFETY: plain call on a window we just placed.
+                    unsafe {
+                        SetWindowPos(p.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                    }
+                }
                 return;
             }
         }
@@ -605,6 +623,113 @@ mod win {
         let framed = borderless && style & WS_CAPTION != 0;
         if off > TOLERANCE || framed {
             apply(p, rect, borderless);
+        }
+        if on_top && !hung(p.hwnd) {
+            // SAFETY: plain query.
+            let exstyle = unsafe { GetWindowLongPtrW(p.hwnd, GWL_EXSTYLE) } as u32;
+            let lost_topmost = exstyle & WS_EX_TOPMOST == 0;
+            let under_taskbar = !lost_topmost && foreground_allows_topmost(seats) && taskbar_above(p.hwnd);
+            if lost_topmost || under_taskbar {
+                if under_taskbar && foreground_is_taskbar_on(p.hwnd) {
+                    release_focus();
+                }
+                push_topmost(p.hwnd);
+            }
+        }
+    }
+
+    fn push_topmost(hwnd: HWND) {
+        // SAFETY: plain query and call on a window this session placed. A single async SetWindowPos avoids Win32
+        // coalescing a back-to-back HWND_TOPMOST + HWND_TOP pair into HWND_TOP alone (which would not set WS_EX_TOPMOST
+        // on a window that lost it).
+        unsafe {
+            let already_topmost = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+            let insert_after = if already_topmost { HWND_TOP } else { HWND_TOPMOST };
+            SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+    }
+
+    fn foreground_is_taskbar_on(hwnd: HWND) -> bool {
+        // SAFETY: plain queries.
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return false;
+            }
+            let cls = class_of(fg);
+            if cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd" {
+                return false;
+            }
+            MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        }
+    }
+
+    /// True when the Windows taskbar on the same monitor sits above `hwnd` in the Z-order (e.g. Explorer
+    /// asynchronously raised `Shell_TrayWnd` after `SetForegroundWindow(GetShellWindow())` or after clicking a
+    /// taskbar icon).
+    fn taskbar_above(hwnd: HWND) -> bool {
+        // SAFETY: pure Z-order walk and class-name query; never blocks on hung windows.
+        unsafe {
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut cur = GetWindow(hwnd, GW_HWNDPREV);
+            for _ in 0..512 {
+                if cur.is_null() {
+                    return false;
+                }
+                if IsWindowVisible(cur) != 0 {
+                    let cls = class_of(cur);
+                    if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd")
+                        && MonitorFromWindow(cur, MONITOR_DEFAULTTONEAREST) == mon
+                    {
+                        return true;
+                    }
+                }
+                cur = GetWindow(cur, GW_HWNDPREV);
+            }
+            false
+        }
+    }
+
+    /// True when no other application (such as Start menu, Discord, or Couchlink) holds foreground focus, so pushing
+    /// topmost game windows back above the taskbar will not cover another app.
+    fn foreground_allows_topmost(seats: &HashMap<usize, Placed>) -> bool {
+        // SAFETY: plain queries.
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() || fg == GetShellWindow() {
+                return true;
+            }
+            let cls = class_of(fg);
+            if cls == "Progman"
+                || cls == "WorkerW"
+                || cls == "Shell_TrayWnd"
+                || cls == "Shell_SecondaryTrayWnd"
+                || cls == "CouchlinkFocusSink"
+            {
+                return true;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut pid);
+            if pid == 0 {
+                return true;
+            }
+            seats.values().any(|p| {
+                let mut spid = 0u32;
+                GetWindowThreadProcessId(p.hwnd, &mut spid);
+                spid == pid
+            })
+        }
+    }
+
+    /// Puts every placed window back at the top of the topmost band (above the Windows taskbar).
+    pub fn raise_topmost(seats: &HashMap<usize, Placed>) {
+        let mut order: Vec<_> = seats.iter().collect();
+        order.sort_by_key(|(seat, _)| **seat);
+        for (_, p) in order {
+            if hung(p.hwnd) {
+                continue;
+            }
+            push_topmost(p.hwnd);
         }
     }
 
@@ -700,6 +825,46 @@ mod win {
             // SAFETY: plain query.
             assert_eq!(unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & WS_CAPTION, 0);
         }
+
+        #[test]
+        fn raise_topmost_and_maintain_restore_topmost_when_on_top_is_set() {
+            let hwnd = window(true);
+            let p = adopt(hwnd);
+            apply(&p, RECT, true);
+            let mut seats = HashMap::new();
+            seats.insert(0, p);
+            let until = Instant::now() + Duration::from_secs(2);
+            while rect_of(hwnd).is_none_or(|r| (r.x, r.w) != (RECT.x, RECT.w)) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let is_topmost = || {
+                // SAFETY: plain query.
+                unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 }
+            };
+            let wait_topmost = |want: bool| {
+                let until = Instant::now() + Duration::from_secs(2);
+                while is_topmost() != want && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                is_topmost()
+            };
+            assert!(!is_topmost());
+            raise_topmost(&seats);
+            assert!(wait_topmost(true), "raise_topmost sets WS_EX_TOPMOST");
+            // Simulate a game stripping topmost (e.g. renderer mode switch).
+            // SAFETY: plain call on our own test window.
+            unsafe {
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            }
+            assert!(!wait_topmost(false));
+            // maintain with on_top = false leaves it non-topmost.
+            maintain(&mut seats, 0, u32::MAX - 1, RECT, true, false);
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(!is_topmost());
+            // maintain with on_top = true restores WS_EX_TOPMOST.
+            maintain(&mut seats, 0, u32::MAX - 1, RECT, true, true);
+            assert!(wait_topmost(true), "maintain(..., on_top=true) restores WS_EX_TOPMOST");
+        }
     }
 
     pub fn show_all(seats: &HashMap<usize, Placed>, front: bool, on_top: bool) {
@@ -757,8 +922,11 @@ mod win {
     }
 
     pub fn release_focus() {
-        // SAFETY: plain call.
-        to_front(unsafe { GetShellWindow() });
+        let target = crate::session::rawkbm::focus_sink_hwnd().unwrap_or_else(|| {
+            // SAFETY: plain call.
+            unsafe { GetShellWindow() }
+        });
+        to_front(target);
     }
 
     pub fn bring_to_front(pid: u32) {

@@ -134,11 +134,12 @@ impl Files {
     }
 }
 
-/// One value to set under HKEY_CURRENT_USER while the session runs. `type` is `string` (REG_SZ) or
-/// `dword` (REG_DWORD); when it is left out, a number means dword and text means string. Key, name and
-/// text values are templates; a dword may be a template too (`"$WIDTH"`), checked once it is expanded.
-/// With `per_seat` the value is set right before each seat's copy starts (for games that read their
-/// settings at start), with that seat's variables; otherwise once, before anything starts.
+/// One value to set under HKEY_CURRENT_USER while the session runs. `type` is `string` (REG_SZ),
+/// `dword` (REG_DWORD), or `unity_float` (an 8-byte double stored under REG_DWORD); when it is left
+/// out, a number means dword and text means string. Key, name and text values are templates; a dword
+/// or unity_float may be a template too (`"$WIDTH"`), checked once it is expanded. With `per_seat`
+/// the value is set right before each seat's copy starts (for games that read their settings at
+/// start), with that seat's variables; otherwise once, before anything starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistryEdit {
     pub key: String,
@@ -163,26 +164,61 @@ fn is_false(b: &bool) -> bool {
 pub enum RegistryType {
     String,
     Dword,
+    /// Unity `PlayerPrefs.SetFloat` on Windows: an 8-byte IEEE-754 little-endian double stored under `REG_DWORD`.
+    #[serde(rename = "unity_float")]
+    UnityFloat,
+}
+
+mod unity_float_bits {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bits: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_f32(f64::from_bits(*bits) as f32)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        let f = f64::deserialize(d)? as f32;
+        if !f.is_finite() {
+            return Err(serde::de::Error::custom("float value must be finite"));
+        }
+        Ok(f64::from(f).to_bits())
+    }
+}
+
+fn parse_unity_float(s: &str) -> Result<RegistryValue, String> {
+    let v = s.trim().parse::<f32>().map_err(|_| format!("{s:?} is not a number for unity_float"))?;
+    if !v.is_finite() {
+        return Err(format!("{s:?} is not a finite number for unity_float"));
+    }
+    Ok(RegistryValue::UnityFloat(f64::from(v).to_bits()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RegistryValue {
     Dword(u32),
+    /// 8-byte IEEE-754 `f64` bit-pattern (`f64::from(val as f32).to_bits()`), for `RegistryType::UnityFloat`.
+    #[serde(with = "unity_float_bits")]
+    UnityFloat(u64),
     Text(String),
 }
 
 impl RegistryEdit {
-    /// The value to write, checked against `type`. A dword may also be written as a decimal string.
+    /// The value to write, checked against `type`. A dword or unity_float may also be written as a decimal string.
     pub fn typed_value(&self) -> Result<RegistryValue, String> {
         match (self.kind, &self.value) {
+            (None, RegistryValue::UnityFloat(_)) => Err("float values need type unity_float".to_string()),
             (None, v) => Ok(v.clone()),
             (Some(RegistryType::String), RegistryValue::Text(s)) => Ok(RegistryValue::Text(s.clone())),
+            (Some(RegistryType::String), _) => Err("type string needs a text value".to_string()),
             (Some(RegistryType::Dword), RegistryValue::Dword(n)) => Ok(RegistryValue::Dword(*n)),
             (Some(RegistryType::Dword), RegistryValue::Text(s)) => {
                 s.trim().parse::<u32>().map(RegistryValue::Dword).map_err(|_| format!("{s:?} is not a number for a dword"))
             }
-            (Some(RegistryType::String), RegistryValue::Dword(_)) => Err("type string needs a text value".to_string()),
+            (Some(RegistryType::Dword), RegistryValue::UnityFloat(_)) => Err("type dword needs an integer value".to_string()),
+            (Some(RegistryType::UnityFloat), RegistryValue::Dword(n)) => Ok(RegistryValue::UnityFloat(f64::from(*n as f32).to_bits())),
+            (Some(RegistryType::UnityFloat), RegistryValue::UnityFloat(bits)) => Ok(RegistryValue::UnityFloat(*bits)),
+            (Some(RegistryType::UnityFloat), RegistryValue::Text(s)) => parse_unity_float(s),
         }
     }
 
@@ -192,14 +228,23 @@ impl RegistryEdit {
         parse_hkcu(&key)?;
         let name = expand(&self.name)?;
         let value = match (&self.value, self.kind) {
-            (RegistryValue::Dword(_), Some(RegistryType::String)) => {
+            (RegistryValue::Dword(_), Some(RegistryType::String)) | (RegistryValue::UnityFloat(_), Some(RegistryType::String)) => {
                 return Err("type string needs a text value".to_string());
             }
+            (RegistryValue::UnityFloat(_), Some(RegistryType::Dword)) => {
+                return Err("type dword needs an integer value".to_string());
+            }
+            (RegistryValue::UnityFloat(_), None) => {
+                return Err("float values need type unity_float".to_string());
+            }
+            (RegistryValue::Dword(n), Some(RegistryType::UnityFloat)) => RegistryValue::UnityFloat(f64::from(*n as f32).to_bits()),
             (RegistryValue::Dword(n), _) => RegistryValue::Dword(*n),
+            (RegistryValue::UnityFloat(bits), Some(RegistryType::UnityFloat)) => RegistryValue::UnityFloat(*bits),
             (RegistryValue::Text(t), kind) => {
                 let t = expand(t)?;
                 match kind {
                     Some(RegistryType::Dword) => t.trim().parse::<u32>().map(RegistryValue::Dword).map_err(|_| format!("{t:?} is not a number for a dword"))?,
+                    Some(RegistryType::UnityFloat) => parse_unity_float(&t)?,
                     _ => RegistryValue::Text(t),
                 }
             }
@@ -910,10 +955,31 @@ mod tests {
         };
         assert_eq!(edit("dword", json!(1)).typed_value(), Ok(RegistryValue::Dword(1)));
         assert_eq!(edit("dword", json!("7")).typed_value(), Ok(RegistryValue::Dword(7)));
+        assert_eq!(edit("unity_float", json!(2)).typed_value(), Ok(RegistryValue::UnityFloat((2.0_f64).to_bits())));
+        assert_eq!(edit("unity_float", json!(2.5)).typed_value(), Ok(RegistryValue::UnityFloat((2.5_f64).to_bits())));
+        assert_eq!(edit("unity_float", json!(-0.5)).typed_value(), Ok(RegistryValue::UnityFloat((-0.5_f64).to_bits())));
+        assert_eq!(edit("unity_float", json!(-1)).typed_value(), Ok(RegistryValue::UnityFloat((-1.0_f64).to_bits())));
+        assert_eq!(edit("unity_float", json!("2")).typed_value(), Ok(RegistryValue::UnityFloat((2.0_f64).to_bits())));
         assert_eq!(edit("string", json!("True")).typed_value(), Ok(RegistryValue::Text("True".into())));
         assert_eq!(edit("", json!(1)).typed_value(), Ok(RegistryValue::Dword(1)));
         assert_eq!(edit("", json!("x")).typed_value(), Ok(RegistryValue::Text("x".into())));
         assert!(edit("string", json!(1)).typed_value().is_err());
+        assert!(edit("dword", json!(2.5)).typed_value().is_err());
+        assert!(edit("", json!(2.5)).typed_value().is_err());
+        // Out-of-range f32 values and non-finite strings are rejected.
+        assert!(serde_json::from_value::<RegistryEdit>(json!({"key": "HKCU\\X", "name": "n", "type": "unity_float", "value": 1e39})).is_err());
+        assert!(serde_json::from_value::<RegistryEdit>(json!({"key": "HKCU\\X", "name": "n", "type": "unity_float", "value": -1e39})).is_err());
+        assert!(edit("unity_float", json!("1e39")).typed_value().is_err());
+        assert!(edit("unity_float", json!("-1e39")).typed_value().is_err());
+        assert!(edit("unity_float", json!("NaN")).typed_value().is_err());
+        assert!(edit("unity_float", json!("inf")).typed_value().is_err());
+        // Fractional unity_float round-trips through JSON and resolves templates.
+        let frac = edit("unity_float", json!(0.1));
+        let round_trip: RegistryEdit = serde_json::from_str(&serde_json::to_string(&frac).unwrap()).unwrap();
+        assert_eq!(round_trip, frac);
+        let templated = edit("unity_float", json!("$SCALE"));
+        let (_, _, resolved) = templated.resolve(&|s| Ok(s.replace("$SCALE", "1.5"))).unwrap();
+        assert_eq!(resolved, RegistryValue::UnityFloat((1.5_f64).to_bits()));
     }
 
     #[test]

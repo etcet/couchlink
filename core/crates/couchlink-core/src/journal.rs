@@ -28,6 +28,7 @@ impl RegRaw {
     pub fn from_value(v: &RegistryValue) -> RegRaw {
         match v {
             RegistryValue::Dword(n) => RegRaw { kind: REG_DWORD, data: to_hex(&n.to_le_bytes()) },
+            RegistryValue::UnityFloat(bits) => RegRaw { kind: REG_DWORD, data: to_hex(&bits.to_le_bytes()) },
             RegistryValue::Text(s) => {
                 let bytes: Vec<u8> = s.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
                 RegRaw { kind: REG_SZ, data: to_hex(&bytes) }
@@ -515,6 +516,7 @@ mod tests {
     #[test]
     fn registry_values_are_stored_raw() {
         assert_eq!(RegRaw::from_value(&RegistryValue::Dword(1)), RegRaw { kind: 4, data: "01000000".into() });
+        assert_eq!(RegRaw::from_value(&RegistryValue::UnityFloat((2.0_f64).to_bits())), RegRaw { kind: 4, data: "0000000000000040".into() });
         assert_eq!(RegRaw::from_value(&RegistryValue::Text("a".into())), RegRaw { kind: 1, data: "61000000".into() });
         assert_eq!(from_hex("0aff").unwrap(), vec![10, 255]);
         assert!(from_hex("0").is_err());
@@ -674,6 +676,8 @@ mod tests {
         // A value that did not exist, in a key that did not exist: both go away again.
         j.set_registry(&key, "Flag", &RegistryValue::Dword(1)).unwrap();
         assert_eq!(reg::read(&sub, "Flag").unwrap(), Some(RegRaw { kind: 4, data: "01000000".into() }));
+        j.set_registry(&key, "Scale", &RegistryValue::UnityFloat((2.0_f64).to_bits())).unwrap();
+        assert_eq!(reg::read(&sub, "Scale").unwrap(), Some(RegRaw { kind: 4, data: "0000000000000040".into() }));
         assert!(reg::key_exists(&sub).unwrap());
         assert_eq!(j.replay(&Undoers::new()).failed, Vec::<String>::new());
         assert!(!reg::key_exists(&sub).unwrap(), "the key it created is removed");

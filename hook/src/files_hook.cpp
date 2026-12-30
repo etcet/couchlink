@@ -8,6 +8,7 @@
 #include <objbase.h>
 #include <shlobj.h>
 
+#include <cstdio>
 #include <cwchar>
 
 namespace cl {
@@ -31,6 +32,9 @@ BOOL(WINAPI* o_RemoveDirectoryW)(LPCWSTR) = nullptr;
 BOOL(WINAPI* o_MoveFileExW)(LPCWSTR, LPCWSTR, DWORD) = nullptr;
 BOOL(WINAPI* o_MoveFileWithProgressW)(LPCWSTR, LPCWSTR, LPPROGRESS_ROUTINE, LPVOID, DWORD) = nullptr;
 BOOL(WINAPI* o_ReplaceFileW)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPVOID, LPVOID) = nullptr;
+BOOL(WINAPI* o_CopyFileW)(LPCWSTR, LPCWSTR, BOOL) = nullptr;
+BOOL(WINAPI* o_CopyFileExW)(LPCWSTR, LPCWSTR, LPPROGRESS_ROUTINE, LPVOID, LPBOOL, DWORD) = nullptr;
+HRESULT(WINAPI* o_CopyFile2)(PCWSTR, PCWSTR, COPYFILE2_EXTENDED_PARAMETERS*) = nullptr;
 HRESULT(WINAPI* o_SHGetKnownFolderPath)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR*) = nullptr;
 HRESULT(WINAPI* o_SHGetFolderPathW)(HWND, int, HANDLE, DWORD, LPWSTR) = nullptr;
 
@@ -344,6 +348,68 @@ BOOL WINAPI d_ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWSTR backup
     return ok;
 }
 
+BOOL WINAPI d_CopyFileW(LPCWSTR existing, LPCWSTR target, BOOL fail_if_exists) {
+    if (Skip(existing) || !g_saves) return o_CopyFileW(existing, target, fail_if_exists);
+    std::wstring from, to;
+    bool from_red = Redirect(existing, from);
+    bool to_red = Redirect(target, to);
+    if (to_red) {
+        ReentryGuard guard;
+        EnsureParents(to);
+    }
+    ReentryGuard call_guard;
+    BOOL ok = o_CopyFileW(from_red ? from.c_str() : existing, to_red ? to.c_str() : target, fail_if_exists);
+    if (!ok && (from_red || to_red)) {
+        DWORD error = GetLastError();
+        Note("CopyFileW failed (" + std::to_string(error) + "): " + Narrow(existing ? existing : L"") +
+             " -> " + Narrow(target ? target : L""));
+        SetLastError(error);
+    }
+    return ok;
+}
+
+BOOL WINAPI d_CopyFileExW(LPCWSTR existing, LPCWSTR target, LPPROGRESS_ROUTINE progress, LPVOID data, LPBOOL cancel, DWORD flags) {
+    if (Skip(existing) || !g_saves) return o_CopyFileExW(existing, target, progress, data, cancel, flags);
+    std::wstring from, to;
+    bool from_red = Redirect(existing, from);
+    bool to_red = Redirect(target, to);
+    if (to_red) {
+        ReentryGuard guard;
+        EnsureParents(to);
+    }
+    ReentryGuard call_guard;
+    BOOL ok = o_CopyFileExW(from_red ? from.c_str() : existing, to_red ? to.c_str() : target, progress, data, cancel, flags);
+    if (!ok && (from_red || to_red)) {
+        DWORD error = GetLastError();
+        Note("CopyFileExW failed (" + std::to_string(error) + "): " + Narrow(existing ? existing : L"") +
+             " -> " + Narrow(target ? target : L""));
+        SetLastError(error);
+    }
+    return ok;
+}
+
+HRESULT WINAPI d_CopyFile2(PCWSTR existing, PCWSTR target, COPYFILE2_EXTENDED_PARAMETERS* params) {
+    if (Skip(existing) || !g_saves) return o_CopyFile2(existing, target, params);
+    std::wstring from, to;
+    bool from_red = Redirect(existing, from);
+    bool to_red = Redirect(target, to);
+    if (to_red) {
+        ReentryGuard guard;
+        EnsureParents(to);
+    }
+    ReentryGuard call_guard;
+    HRESULT hr = o_CopyFile2(from_red ? from.c_str() : existing, to_red ? to.c_str() : target, params);
+    if (FAILED(hr) && (from_red || to_red)) {
+        DWORD error = GetLastError();
+        char hrbuf[16];
+        std::snprintf(hrbuf, sizeof(hrbuf), "0x%08lX", static_cast<unsigned long>(hr));
+        Note("CopyFile2 failed (" + std::string(hrbuf) + "): " + Narrow(existing ? existing : L"") +
+             " -> " + Narrow(target ? target : L""));
+        SetLastError(error);
+    }
+    return hr;
+}
+
 // The shell checks and creates the real folder with ordinary file calls; those must not be redirected, so the
 // original runs under the guard. The returned string is rewritten afterwards.
 HRESULT WINAPI d_SHGetKnownFolderPath(REFKNOWNFOLDERID id, DWORD flags, HANDLE token, PWSTR* out) {
@@ -429,6 +495,10 @@ void InstallFiles() {
         HK(k, MoveFileExW);
         HK(k, MoveFileWithProgressW);
         HK(k, ReplaceFileW);
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        HK(GetProcAddress(k, "CopyFileW") ? k : k32, CopyFileW);
+        HK(GetProcAddress(k, "CopyFileExW") ? k : k32, CopyFileExW);
+        HK(GetProcAddress(k, "CopyFile2") ? k : k32, CopyFile2);
         HMODULE sh = GetModuleHandleW(L"shell32.dll");
         if (!sh) sh = LoadLibraryW(L"shell32.dll");
         HK(sh, SHGetKnownFolderPath);

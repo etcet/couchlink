@@ -35,6 +35,8 @@ answer EOS, so copies of such a game on one PC cannot find each other. The refin
 | Backrooms: Escape Together | 2141730 | per-seat json with its own id and name |
 | Escape The Backrooms | 1943950 | recipe field `epic_emu: "nemirtingas-eos"` |
 | Killing Floor 2 | 232090 | `epic_emu: "nemirtingas-eos"`, plus items/achievements json for gbe |
+| Sledding Game | 3438850 | Unity 6 + FishNet + PlayEveryWare EOS (`EOSLobbyManager`, Steam session ticket login) |
+| Big Walk | 1478500 | Unity 6 + `EOSSDK-Win64-Shipping.dll` (`StreamingAssets/EOS/`, Steam login) |
 
 What a stand-in for local copies would take:
 

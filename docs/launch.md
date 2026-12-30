@@ -173,7 +173,7 @@ the seat's gamescope on Linux. The Library shows such games with a "Pad controls
 **window.exe**: for a launcher that starts the game and exits, or a game whose window belongs to another process than the one launched. `"window": {"exe": "Game.exe"}`: the process is looked for by exe name among the processes the launch started, then among all processes that began after the launch
 (and that no other seat has taken). The window is placed, kept in place and the seat's end watched on that process, and it is put in a job of its own so it ends with the session.
 
-**registry**: values under HKCU. Key, name and text values are templates; a dword may be a template (`"type": "dword", "value": "$WIDTH"`), checked once expanded. `per_seat: true` sets it right before each seat's launch (the registry keeps the last seat's value until the end),
+**registry**: values under HKCU. Key, name and text values are templates; a `dword` or `unity_float` (Unity's `PlayerPrefs.SetFloat` 8-byte double stored as `REG_DWORD`) may be a template (`"type": "dword", "value": "$WIDTH"`), checked once expanded. `per_seat: true` sets it right before each seat's launch (the registry keeps the last seat's value until the end),
 otherwise it is set once up front. Each write journals the value it replaces.
 
 ## Session pipeline (Windows)
