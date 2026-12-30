@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "id": "terraria",
+  "game": "Terraria",
+  "match": { "steamAppId": 105600, "exe": "Terraria.exe" },
+  "players": [2, 8],
+  "mode": "instances",
+  "steam": "goldberg",
+  "present": "window",
+  "launch": {
+    "exe": "Terraria.exe",
+    "args": "-savedirectory \"$GAMEDIR/saves\"",
+    "env": { "__COMPAT_LAYER": "HIGHDPIAWARE" }
+  },
+  "files": { "link": "all" },
+  "edits": [
+    {
+      "file": "saves/config.json",
+      "format": "json",
+      "per_seat": true,
+      "create": true,
+      "set": [
+        { "pointer": "/Fullscreen", "as": "bool", "value": "false" },
+        { "pointer": "/WindowMaximized", "as": "bool", "value": "false" },
+        { "pointer": "/WindowBorderless", "as": "bool", "value": "false" },
+        { "pointer": "/DisplayWidth", "as": "number", "value": "$WIDTH" },
+        { "pointer": "/DisplayHeight", "as": "number", "value": "$HEIGHT" },
+        { "pointer": "/PlayWhenUnfocused", "as": "bool", "value": "true" },
+        { "pointer": "/AllowUnfocusedInputOnGamepad", "as": "bool", "value": "true" },
+        { "pointer": "/UPnPEnabled", "as": "bool", "value": "false" }
+      ]
+    }
+  ],
+  "locks": ["*"],
+  "input": { "xinput": true, "dinput": false, "rawinput": false },
+  "window": { "borderless": true, "settle_ms": 3000, "wait_ms": 60000 },
+  "tips": [
+    "Run Terraria once from Steam first to install the XNA Framework, then close it.",
+    "Each seat has its own characters and worlds. Create a different character name for each player and leave cloud saves off.",
+    "Player 1: choose Multiplayer, Host & Play, then a character and world. Disable Steam Multiplayer and use port 7777.",
+    "Once player 1 is in the world, the others choose Multiplayer, Join via IP and enter 127.0.0.1, port 7777. Have guests save and exit before the host."
+  ]
+}
