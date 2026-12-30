@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "id": "schedule-i",
+  "game": "Schedule I",
+  "match": { "steamAppId": 3164500, "exe": "Schedule I.exe" },
+  "players": [2, 4],
+  "mode": "instances",
+  "steam": "goldberg",
+  "goldberg": { "experimental": true },
+  "present": "window",
+  "launch": {
+    "exe": "Schedule I.exe",
+    "args": "-screen-fullscreen 0 -popupwindow -screen-width $WIDTH -screen-height $HEIGHT -logFile \"$GAMEDIR/ScheduleI.log\""
+  },
+  "files": {
+    "link": "all",
+    "saves": ["$USERPROFILE/AppData/LocalLow/TVGS/Schedule I/Saves"]
+  },
+  "registry": [
+    { "key": "HKCU\\Software\\TVGS\\Schedule I", "name": "DisplayMode_h1925482108", "type": "dword", "value": 0 },
+    { "key": "HKCU\\Software\\TVGS\\Schedule I", "name": "Screenmanager Fullscreen mode_h3630240806", "type": "dword", "value": 3 },
+    { "key": "HKCU\\Software\\TVGS\\Schedule I", "name": "Screenmanager Resolution Use Native_h1405027254", "type": "dword", "value": 0 },
+    { "key": "HKCU\\Software\\TVGS\\Schedule I", "name": "Screenmanager Resolution Width_h182942802", "type": "dword", "value": "$WIDTH", "per_seat": true },
+    { "key": "HKCU\\Software\\TVGS\\Schedule I", "name": "Screenmanager Resolution Height_h2627697771", "type": "dword", "value": "$HEIGHT", "per_seat": true },
+    { "key": "HKCU\\Software\\TVGS\\Schedule I", "name": "Screenmanager Resolution Window Width_h2524650974", "type": "dword", "value": "$WIDTH", "per_seat": true },
+    { "key": "HKCU\\Software\\TVGS\\Schedule I", "name": "Screenmanager Resolution Window Height_h1684712807", "type": "dword", "value": "$HEIGHT", "per_seat": true }
+  ],
+  "locks": ["*"],
+  "input": { "xinput": true, "dinput": false, "rawinput": true },
+  "window": {
+    "borderless": true,
+    "wait_ms": 60000,
+    "place_after": { "file": "ScheduleI.log", "contains": "Setting resolution to:" }
+  },
+  "tips": [
+    "Wait for every player to reach the main menu. Leave Display Mode set to Windowed; CouchLink positions each copy after the game applies its settings.",
+    "Player 1: click + in the main menu. In the friends overlay, choose Invite All or right-click a player and choose Invite to Game.",
+    "Other players: stay on the main menu. Invitations are accepted automatically. Once everyone is in the same lobby, player 1 can start or load a game.",
+    "Each seat uses its own local profile and saves, separate from your normal Steam game."
+  ]
+}
